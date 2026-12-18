@@ -2,9 +2,9 @@
   "manifest_version": 3,
   "name": "PagePin — comments on any page",
   "short_name": "PagePin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Drop Figma-style comment pins anywhere on a web page, then export a self-contained HTML snapshot with the comments baked in.",
-  "permissions": ["activeTab", "scripting", "storage"],
+  "permissions": ["activeTab", "scripting", "storage", "downloads", "offscreen"],
   "host_permissions": ["<all_urls>"],
   "background": { "service_worker": "background.js" },
   "action": {

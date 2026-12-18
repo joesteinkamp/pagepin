@@ -5,6 +5,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { exportAndCollect } = require('./lib');
 
 const EXT = path.resolve(__dirname, '../extension');
 const SITE = path.resolve(__dirname, 'site');
@@ -47,9 +48,10 @@ const check = (name, ok, extra = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  
     await toggle();
 
     const host = page.locator('#pagepin-root');
-    await host.locator('.bar').waitFor();
-    check('toolbar renders', await host.locator('.bar').isVisible());
-    check('starts in comment mode with no comments', await host.locator('.capture').count() === 1);
+    const float = page.locator('#pagepin-root');
+    await float.locator('.bar').waitFor();
+    check('toolbar renders', await float.locator('.bar').isVisible());
+    check('starts in comment mode with no comments', await float.locator('.capture').count() === 1);
 
     // Comment 1 on the headline
     const h1 = await page.locator('h1.title').boundingBox();
@@ -67,7 +69,7 @@ const check = (name, ok, extra = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  
 
     // Leave comment mode, open pin 1, reply + resolve
     await page.keyboard.press('c');
-    check('C toggles comment mode off', await host.locator('.capture').count() === 0);
+    check('C toggles comment mode off', await float.locator('.capture').count() === 0);
     await host.locator('.pin[data-id]').first().click();
     await host.locator('textarea[data-field="reply"]').fill('Agreed, will fix');
     await host.locator('[data-act="reply"]').click();
@@ -86,24 +88,21 @@ const check = (name, ok, extra = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  
     // Persistence across reload
     await page.reload();
     await toggle();
-    await host.locator('.bar').waitFor();
+    await float.locator('.bar').waitFor();
     check('comments persist across reload', await host.locator('.pin[data-id]').count() === 2);
     await page.fill('#name', 'typed value');
 
     // Panel
-    await host.locator('[data-act="panel"]').click();
-    check('panel lists both comments', await host.locator('.item').count() === 2);
+    await float.locator('[data-act="panel"]').click();
+    check('panel lists both comments', await float.locator('.item').count() === 2);
 
     await page.screenshot({ path: path.join(OUT, 'live.png') });
 
     // Export
-    const dlP = page.waitForEvent('download');
-    await host.locator('[data-act="export"]').click();
-    const dl = await dlP;
-    const file = path.join(OUT, dl.suggestedFilename());
-    await dl.saveAs(file);
+    const file = await exportAndCollect(sw, page, OUT);
+    if (!file) throw new Error('no download');
     const html = fs.readFileSync(file, 'utf8');
-    check('export downloaded', html.length > 1000, `${dl.suggestedFilename()} ${(html.length / 1024).toFixed(0)} KB`);
+    check('export downloaded', html.length > 1000, `${path.basename(file)} ${(html.length / 1024).toFixed(0)} KB`);
     check('no page scripts / handlers', !/onclick=|insertRule\(/.test(html) && (html.match(/<script/g) || []).length === 1);
     check('no extension UI in snapshot', !html.includes('id="pagepin-root"'));
     check('image inlined', /<img[^>]+id="pic"[^>]+src="data:image\/svg\+xml/.test(html) || /<img[^>]+src="data:image\/svg\+xml[^>]+id="pic"/.test(html));
@@ -126,11 +125,12 @@ const check = (name, ok, extra = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  
     const external = [];
     await view.route('**/*', (r) => { const u = r.request().url(); if (u.startsWith('file:') || u.startsWith('data:')) return r.continue(); external.push(u); r.abort(); });
     await view.goto('file://' + file);
-    const vhost = view.locator('div[style*="2147483647"]').last();
+    const vhosts = view.locator('div[style*="2147483647"]');
+    const vhost = vhosts.nth(0), vfloat = vhosts.nth(1);
     await vhost.locator('.pin').first().waitFor();
     check('viewer shows 2 pins', await vhost.locator('.pin').count() === 2);
-    check('viewer panel lists replies', (await vhost.locator('.item').first().innerText()).includes('Agreed, will fix'));
-    check('viewer escapes comment text', (await vhost.locator('.item').nth(1).innerText()).includes('<real> photo & check "quotes"'));
+    check('viewer panel lists replies', (await vfloat.locator('.item').first().innerText()).includes('Agreed, will fix'));
+    check('viewer escapes comment text', (await vfloat.locator('.item').nth(1).innerText()).includes('<real> photo & check "quotes"'));
     const vh1 = await view.locator('h1.title').boundingBox();
     const vpin = await vhost.locator('.pin').first().boundingBox();
     check('viewer pin sits on its anchor', Math.abs(vpin.x - (vh1.x + 40)) < 4 && Math.abs(vpin.y + vpin.height - (vh1.y + 10)) < 8, `pin ${Math.round(vpin.x)},${Math.round(vpin.y + vpin.height)} vs ${Math.round(vh1.x + 40)},${Math.round(vh1.y + 10)}`);

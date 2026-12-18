@@ -26,34 +26,54 @@ when the layout reflows, in the live page and in the export.
 
 ## What the export contains
 
-- The DOM as you saw it, with page scripts and `on*` handlers removed
+- The DOM as you saw it, with every script and `on*` handler removed
 - All CSS inlined in document order, read via the CSSOM, so CSS-in-JS (`insertRule`) styles,
-  `@import`s, and cross-origin stylesheets are all captured
-- Images, CSS `url()` assets (backgrounds, fonts), canvases, video posters and favicon as `data:` URLs
-- Form values frozen (passwords and file inputs excluded)
+  constructed/adopted sheets, `@import`s (with `layer()`/`supports()`/media) and cross-origin
+  stylesheets are all captured
+- Images (incl. `srcset` density, `blob:` and `<input type=image>`), CSS `url()`/`image-set()`
+  assets, external SVG sprites, canvases, video posters and icons, as `data:` URLs
+- Form values frozen, except secrets: passwords, hidden inputs, card / one-time-code fields and
+  CSRF meta tags are dropped. The page URL is saved without its query string.
 - A small read-only viewer: pins, thread popovers, a comments panel, show-resolved / hide-pins
   toggles, **j/k** to step through comments
 
-It opens offline and makes zero network requests (verified in the e2e test).
+### How the export stays safe
+
+1. The page is cloned into an **inert document**, so page code (e.g. custom-element
+   constructors) never runs against the copy and nothing loads while it's processed.
+2. Assets are fetched by the service worker; **cross-origin requests never carry cookies**.
+3. The result is serialized, **re-parsed with `DOMParser` and sanitized until stable**, so the
+   sanitizer judges exactly the tree the recipient's browser will build (`</style>` breakouts,
+   `java&#9;script:` URLs, declarative shadow DOM, `<xmp>`, doctype tricks are all covered by tests).
+4. Only then is the viewer script added. The file is downloaded by the extension, so the page
+   never gets a handle on it.
 
 ### Known limits
 
 - Content inside other components' shadow DOM isn't captured
-- `<iframe>`s become labelled placeholders; `<audio>`, `<embed>`, `<object>` are dropped
-- Assets over 15 MB are skipped (left as absolute URLs)
-- Lazy-loaded images that never loaded are captured as whatever the browser had
+- `<iframe>`/`<object>`/`<embed>` become labelled placeholders; `<audio>` is dropped
+- An image the extension can't re-fetch or read back (e.g. hotlink-protected, cross-origin, no
+  CORS) keeps its remote URL, so the export will request it when opened
+- Assets over 15 MB are skipped; fonts added only via `new FontFace()` aren't captured
+- A page's own *window*-level capture key handlers registered before PagePin can still see keys
+- Pins re-anchor by element fingerprint (tag + text/src); if the element's content changes *and*
+  its position in the DOM changes, the pin falls back to where it was placed
 
 ## Permissions
 
 `activeTab` + `scripting` inject the UI only when you click the icon. `storage` keeps comments.
-`<all_urls>` host access lets the exporter fetch cross-origin CSS, fonts and images to inline them.
+`downloads` + `offscreen` save the export without exposing it to the page. `<all_urls>` host
+access lets the exporter fetch cross-origin CSS, fonts and images to inline them.
 
 ## Test
 
 ```sh
-CHROME_PATH=/path/to/chromium NODE_PATH=$(npm root -g) node test/e2e.js
+export CHROME_PATH=/path/to/chromium NODE_PATH=$(npm root -g)
+node test/e2e.js       # happy path: comment, reply, resolve, persist, export, open offline
+node test/hostile.js   # regression suite: XSS/exfil vectors, leaks, cascade, SPA, keys, zoom
 ```
 
-Loads the extension in headless Chromium against `test/site/`, drops/replies/resolves comments,
-exports, then opens the export with the network blocked and checks styles, pins and zero requests.
+Both load the unpacked extension in headless Chromium. `e2e.js` uses `test/site/`;
+`hostile.js` uses `test/hostile-site/` served from two origins (127.0.0.1:18811 and
+localhost:18812) so cross-site behaviour is real. Every case in `hostile.js` was a reproduced bug.
 `test/make-icons.js` regenerates `extension/icons/`.

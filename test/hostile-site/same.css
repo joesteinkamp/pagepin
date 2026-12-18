@@ -1,0 +1,4 @@
+@import url("layer.css") layer(base);
+.lay { color: rgb(0, 0, 255); }
+.gradfill { fill: url(#grad); }
+.isx2 { background-image: image-set("small.png" 1x); }
