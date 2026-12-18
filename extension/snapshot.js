@@ -15,7 +15,9 @@
   const NAV_ATTRS = new Set(['href', 'xlink:href', 'action', 'formaction']);
   const DROP_ELEMENTS = 'script, noscript, template, xmp, noembed, noframes, plaintext, iframe, frame, object, embed, applet, portal, base, audio, track, source:not(picture > source)';
   const SECRET_AUTOCOMPLETE = /cc-|one-time-code|password/i;
-  const SECRET_NAME = /pass|pwd|secret|token|otp|cvv|cvc|ssn|pin\b|csrf|nonce/i;
+  const SECRET_TOKENS = new Set(['pass', 'password', 'passwd', 'passcode', 'pwd', 'pw', 'secret', 'token', 'otp', 'totp', 'mfa', 'cvv', 'cvc', 'csc', 'ssn', 'pin', 'csrf', 'xsrf', 'nonce', 'apikey', 'key']);
+  const tokensOf = (str) => String(str).replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const looksSecret = (el) => tokensOf((el.name || '') + ' ' + (el.id || '')).some((t) => SECRET_TOKENS.has(t));
   const TRANSPARENT = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
   const abs = (u, base) => { try { return new URL(u, base).href; } catch { return null; } };
@@ -45,21 +47,38 @@
       if (!url || !/^(https?|file):/i.test(url)) return Promise.resolve(null);
       const key = (asText ? 'T|' : 'B|') + url;
       if (cache.has(key)) return cache.get(key);
-      // The service worker fetches WITHOUT cookies and without the HTTP cache (see background.js).
-      // Anything that needs the user's session is read back from what the page already rendered.
+      // Same-origin: fetched here with the page's own session (the page can read these anyway;
+      // a cross-origin redirect drops cookies and then needs CORS). Cross-origin: the service
+      // worker fetches WITHOUT cookies and without the HTTP cache (see background.js).
+      let sameOrigin = false;
+      try { sameOrigin = new URL(url).origin === location.origin; } catch {}
+      const viaWorker = () => new Promise((resolve) => {
+        chrome.runtime.sendMessage({ type: 'pagepin:fetch', url, asText }, (res) => {
+          if (chrome.runtime.lastError || !res || res.error) return resolve(null);
+          resolve(asText ? res.text : res.dataUrl);
+        });
+      });
       const p = new Promise((resolve) => {
-        queue.push(() => new Promise((done) => {
-          chrome.runtime.sendMessage({ type: 'pagepin:fetch', url, asText }, (res) => {
-            done();
-            if (chrome.runtime.lastError || !res || res.error) return resolve(null);
-            resolve(asText ? res.text : res.dataUrl);
-          });
-        }));
+        queue.push(async () => {
+          let out = null;
+          if (sameOrigin) out = await fetchSameOrigin(url, asText).catch(() => null);
+          if (out == null) out = await viaWorker();
+          resolve(out);
+        });
         pump();
       });
       cache.set(key, p);
       return p;
     };
+  }
+
+  async function fetchSameOrigin(url, asText) {
+    const res = await fetch(url, { credentials: 'same-origin', cache: 'no-store', redirect: 'follow' });
+    if (!res.ok || new URL(res.url).origin !== location.origin) return null;
+    if (asText) return res.text();
+    const blob = await res.blob();
+    if (blob.size > 15 * 1024 * 1024) return null;
+    return new Promise((resolve) => { const r = new FileReader(); r.onload = () => resolve(r.result); r.onerror = () => resolve(null); r.readAsDataURL(blob); });
   }
 
   // ---------------- CSS ----------------
@@ -175,7 +194,25 @@
     const comments = [];
     while (tw.nextNode()) comments.push(tw.currentNode);
     comments.forEach((c) => c.remove());
+    // No remote resource may survive: anything not data:/fragment is removed (counted), so
+    //    structural surprises can never turn into requests when the export is opened.
+    doc.querySelectorAll('style').forEach((st) => {
+      const t = st.textContent;
+      if (hasRemoteCss(t) || hasRemoteCss(decodeCssEscapes(t))) kill(st);
+    });
+    for (const el of doc.querySelectorAll('[style]')) {
+      const raw = el.getAttribute('style');
+      if (hasRemoteCss(raw) || hasRemoteCss(decodeCssEscapes(raw)) || hasRemoteCss(el.style ? el.style.cssText : '')) { el.removeAttribute('style'); removed++; }
+    }
     for (const el of doc.querySelectorAll('*')) {
+      const tag = el.localName;
+      for (const at of [...el.attributes]) {
+        const name = at.name.toLowerCase();
+        if (RESOURCE_ATTRS.has(name) && !(NAVIGATING.test(tag) && (name === 'href' || name === 'xlink:href'))) {
+          const vals = name === 'srcset' ? srcsetUrls(at.value) : [at.value];
+          if (vals.some((v) => v.trim() && !isData(v) && !isFragment(v))) { el.removeAttribute(at.name); removed++; continue; }
+        }
+      }
       for (const at of [...el.attributes]) {
         const name = at.name.toLowerCase();
         if (name.startsWith('on') || name === 'srcdoc' || name === 'formtarget' || name === 'ping') { el.removeAttribute(at.name); removed++; continue; }
@@ -189,6 +226,60 @@
     return removed;
   }
 
+  const RESOURCE_ATTRS = new Set(['src', 'srcset', 'poster', 'background', 'data', 'lowsrc', 'dynsrc', 'href', 'xlink:href', 'codebase', 'manifest', 'icon', 'archive']);
+  const NAVIGATING = /^(a|area)$/;
+  // srcset candidate URLs per the HTML spec (data: URLs contain commas, so don't split on ",").
+  function srcsetUrls(v) {
+    const out = [];
+    let i = 0;
+    while (i < v.length) {
+      while (i < v.length && /[\s,]/.test(v[i])) i++;
+      if (i >= v.length) break;
+      let j = i;
+      while (j < v.length && !/\s/.test(v[j])) j++;
+      let url = v.slice(i, j);
+      const trailing = /,+$/.test(url);
+      url = url.replace(/,+$/, '');
+      out.push(url);
+      i = j;
+      if (!trailing) { let depth = 0; while (i < v.length && !(v[i] === ',' && depth === 0)) { if (v[i] === '(') depth++; if (v[i] === ')') depth--; i++; } }
+    }
+    return out;
+  }
+  function decodeCssEscapes(t) {
+    return String(t).replace(/\\([0-9a-fA-F]{1,6})\s?/g, (m, h) => { try { return String.fromCodePoint(parseInt(h, 16)); } catch { return ''; } }).replace(/\\(.)/g, '$1');
+  }
+  function hasRemoteCss(t) {
+    if (!t) return false;
+    t = String(t).replace(/\/\*[\s\S]*?\*\//g, '') // comments can't load anything
+      .replace(/@namespace[^;]*;/gi, '');            // a namespace URL is a name, not a load
+    if (/@import/i.test(t)) return true;
+    const urls = [];
+    t.replace(/url\(\s*(['"]?)([^'")]*)\1\s*\)/gi, (a, q, u) => { urls.push(u); return a; });
+    t.replace(/image-set\(([^;{}]*)\)/gi, (a, inner) => { inner.replace(/(['"])([^'"]+)\1/g, (b, q, u) => { urls.push(u); return b; }); return a; });
+    return urls.some((u) => u.trim() && !isData(u) && !isFragment(u));
+  }
+
+  // The parser puts anything outside <head>/<body> into <body> (a node before <head> drags the
+  // head's metas, incl. our CSP, into body where Chrome ignores them). Do it ourselves, first.
+  function normalizeRoot(doc) {
+    const root = doc.documentElement;
+    let head = doc.head, body = doc.body;
+    if (!head) { head = doc.createElement('head'); root.prepend(head); }
+    if (!body) { body = doc.createElement('body'); root.append(body); }
+    const before = [], after = [];
+    let seenBody = false;
+    for (const n of [...root.childNodes]) {
+      if (n === head) continue;
+      if (n === body) { seenBody = true; continue; }
+      (seenBody ? after : before).push(n);
+    }
+    body.prepend(...before);
+    body.append(...after);
+    root.prepend(head);
+    root.append(body);
+  }
+
   // Chrome's serializer doesn't emit the extra newline after <pre>/<textarea>/<listing>, and the
   // parser eats one, so compensate before every serialization.
   function protectLeadingNewlines(doc) {
@@ -199,6 +290,7 @@
   }
 
   function serializeDoc(doc, doctype) {
+    normalizeRoot(doc);
     protectLeadingNewlines(doc);
     return doctype + doc.documentElement.outerHTML;
   }
@@ -248,7 +340,7 @@
   }
 
   // ---------------- main ----------------
-  NS.buildSnapshot = async function buildSnapshot({ comments, resolveAnchorEl, hostIds, uiCss, viewerSrc, pageUrl, sha256 }) {
+  NS.buildSnapshot = async function buildSnapshot({ comments, resolveAnchorEl, hostIds, uiCss, viewerSrc, pageUrl, sha256, wasPassword }) {
     const doc = document;
     const fetchAsset = makeFetcher();
     const marks = [];
@@ -298,7 +390,8 @@
       const type = (o.type || '').toLowerCase();
       const secret = type === 'password' || type === 'hidden' || type === 'file'
         || SECRET_AUTOCOMPLETE.test(o.getAttribute('autocomplete') || '')
-        || SECRET_NAME.test((o.name || '') + ' ' + (o.id || '')); // e.g. a show-password toggle (type=text)
+        || (wasPassword && wasPassword(o)) // a show-password toggle flipped it to type=text
+        || looksSecret(o);
       if (secret) { f.removeAttribute('value'); if (o.tagName === 'TEXTAREA') f.textContent = ''; return; }
       if (o.tagName === 'TEXTAREA') f.textContent = o.value;
       else if (o.tagName === 'SELECT') [...f.options].forEach((opt, i) => opt.toggleAttribute('selected', !!(o.options[i] && o.options[i].selected)));
@@ -446,6 +539,7 @@
     const sheetCss = await Promise.all(sheets.map((s) => (s.disabled ? '' : sheetText(s, fetchAsset))));
     const adoptedCss = await Promise.all((doc.adoptedStyleSheets || []).map((s) => sheetText(s, fetchAsset)));
     await Promise.all(jobs);
+    $$('style:not([data-pp-sheet])').forEach((n) => n.remove()); // no sheet = not CSS we can vouch for
     $$('[data-pp-sheet]').forEach((n) => {
       const i = +n.getAttribute('data-pp-sheet');
       const svg = n.namespaceURI === 'http://www.w3.org/2000/svg';
@@ -486,7 +580,8 @@
       comments: comments.map((c) => ({ ...c, anchor: { rx: c.anchor.rx, ry: c.anchor.ry, x: c.anchor.x, y: c.anchor.y } })),
     };
     const jsonSafe = (v) => JSON.stringify(v).replace(/</g, '\\u003c');
-    const scriptText = `(${viewerSrc})(${jsonSafe(data)}, ${jsonSafe(uiCss)});`;
+    // The parser normalizes CRLF in script text; normalize first so the CSP hash matches.
+    const scriptText = `(${viewerSrc})(${jsonSafe(data)}, ${jsonSafe(uiCss)});`.replace(/\r\n?/g, '\n');
     const csp = `default-src 'none'; img-src data:; font-src data:; media-src data:; style-src 'unsafe-inline' data:; script-src 'sha256-${await sha256(scriptText)}'; form-action 'none'; base-uri 'none'`;
     const cspMeta = inert.createElement('meta');
     cspMeta.setAttribute('http-equiv', 'Content-Security-Policy');
@@ -507,6 +602,11 @@
     const verify = new DOMParser().parseFromString(html, 'text/html');
     const scripts = verify.querySelectorAll('script');
     if (scripts.length !== 1 || scripts[0].textContent !== scriptText) throw new Error('viewer script did not survive intact');
+    if (scripts[0].parentNode !== verify.body) throw new Error('viewer script misplaced');
+    const first = verify.head.children;
+    if (!(first[0] && first[0].matches('meta[charset]') && first[1] && first[1].getAttribute('http-equiv') === 'Content-Security-Policy' && first[1].getAttribute('content') === csp)) {
+      throw new Error('CSP is not at the top of <head>');
+    }
     scripts[0].remove();
     if (sanitizeTree(verify, opts) !== 0) throw new Error('snapshot failed final safety check');
 

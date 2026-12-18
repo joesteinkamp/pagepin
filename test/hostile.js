@@ -23,6 +23,10 @@ function serveA() {
     const u = req.url.split('?')[0];
     let f = path.join(SITE, decodeURIComponent(u));
     if (u.startsWith('/spa')) f = path.join(SITE, 'spa.html');
+    if (u === '/private.png') { // same-origin asset behind the user's session
+      if (!(req.headers.cookie || '').includes('own=1')) { res.writeHead(403); return res.end(); }
+      res.writeHead(200, { 'content-type': 'image/png' }); return res.end(png);
+    }
     if (u === '/redir') { res.writeHead(302, { location: new URL(req.url, A).searchParams.get('to') }); return res.end(); }
     if (!f.startsWith(SITE) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) { res.writeHead(404); return res.end(); }
     res.writeHead(200, { 'content-type': types[path.extname(f)] || 'application/octet-stream' });
@@ -43,10 +47,21 @@ function serveB() {
     if (u === '/beacon.png' || u === '/f-ZHE.woff2') return req.headers['sec-fetch-dest'] === 'empty' ? send('text/plain', 'no', 404) : send(u.endsWith('.png') ? 'image/png' : 'font/woff2', png);
     if (u === '/evilsprite.svg') return send('image/svg+xml', '<svg xmlns="http://www.w3.org/2000/svg"><symbol id="e" viewBox="0 0 10 10"><style>body{background:red!important}</style><rect width="10" height="10" fill="green"/></symbol></svg>');
     if (u.startsWith('/big/')) return send('image/png', BIG);
+    if (u === '/imgsprite.svg') return send('image/svg+xml', '<svg xmlns="http://www.w3.org/2000/svg"><symbol id="s" viewBox="0 0 10 10"><image href="http://localhost:18812/sprimg.png" width="10" height="10"/></symbol></svg>');
     if (u === '/hotlink.png') return (req.headers.referer || '').includes('18811') ? send('image/png', png) : send('text/plain', 'hotlink denied', 403);
     if (/\.png$/.test(u)) return send('image/png', png);
     send('text/plain', 'nf', 404);
   }).listen(18812, '127.0.0.1', r)));
+}
+
+// Remote URLs in resource positions (links/<a href> are navigation, not loads). Checked on the
+// markup itself because the export's CSP blocks requests before page.route() could see them.
+function remoteRefs(html) {
+  const markup = html.replace(/<script[\s\S]*<\/script>/i, '').replace(/@namespace[^;]*;/gi, '').replace(/<a\s[^>]*>/gi, '').replace(/<area\s[^>]*>/gi, '').replace(/<form\s[^>]*>/gi, '');
+  const hits = [];
+  markup.replace(/\s(src|href|xlink:href|poster|background|srcset|data)\s*=\s*"(?!data:|#)([^"]+)"/gi, (m, a, v) => { if (v.trim()) hits.push(a + '=' + v.slice(0, 60)); return m; });
+  markup.replace(/url\(\s*(?:&quot;|"|')?(?!data:|#)([^"')&]+)/gi, (m, v) => { if (v.trim()) hits.push('url(' + v.slice(0, 60)); return m; });
+  return hits;
 }
 
 let failures = 0;
@@ -86,7 +101,7 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
   }
 
   try {
-    await ctx.addCookies([{ name: 'sess', value: 'abc', domain: 'localhost', path: '/', sameSite: 'Lax' }]);
+    await ctx.addCookies([{ name: 'sess', value: 'abc', domain: 'localhost', path: '/', sameSite: 'Lax' }, { name: 'own', value: '1', domain: '127.0.0.1', path: '/', sameSite: 'Lax' }]);
 
     // ---- C1: confused-deputy read of cross-site authenticated data ----
     {
@@ -107,7 +122,7 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
       check('C3 page custom-element code never touched the clone', !html.includes('ce-injected'));
       check('C4f doctype is fixed', html.startsWith('<!DOCTYPE html>\n<!--'));
       check('export has exactly one script (the viewer)', (html.match(/<script/gi) || []).length === 1);
-      const markup = html.replace(/<script[\s\S]*<\/script>/i, '').replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '');
+      const markup = html.replace(/<script[\s\S]*<\/script>/i, '').replace(/@namespace[^;]*;/gi, '').replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '');
       check('no on* handlers in export markup', !/<[^>]+\son[a-z]+\s*=/i.test(markup));
       check('no javascript: URLs in export', !/javascript:/i.test(html.replace(/<script[\s\S]*<\/script>/i, '')));
       const { v, errs } = await offline(file);
@@ -141,6 +156,7 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
       check('M1 fragment url(#id) kept local', /url\((&quot;|"|')?#c/.test(html) && !/leaks\.html#c|same\.css#grad/.test(html));
       const { v, reqs } = await offline(file);
       check('M2 zero network requests offline (failed assets become blanks, never remote URLs)', reqs.length === 0, reqs.join(', '));
+      check('M2 no remote URLs anywhere in the markup', remoteRefs(html).length === 0, remoteRefs(html).join(' | '));
       const got = await v.evaluate(() => ({
         ord: getComputedStyle(document.querySelector('.ord')).color,
         lay: getComputedStyle(document.getElementById('lay')).color,
@@ -355,6 +371,98 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
         await a.close(); await b.close();
       }
       check('R2-M8 no resurrected or lost comments across 4 two-tab races', resurrected === 0 && lost === 0, `resurrected ${resurrected}, lost ${lost}`);
+    }
+
+    // ---- Round 3 ----
+    {
+      const p = await open(A + '/r3.html', seedComment('#h', { text: 'Жук' }));
+      await p.waitForTimeout(200);
+      const file = await exportAndCollect(sw, p, OUT);
+      check('R3-M2 export succeeds with "</body>" in post-body CSS', !!file);
+      const html = fs.readFileSync(file, 'utf8');
+      check('R3-C1 no remote URLs in the markup (sheet-less <style> breakout, sprite <image>)', remoteRefs(html).length === 0, remoteRefs(html).join(' | '));
+      check('R3-M5 show-password value (field with no telling name) not exported', !html.includes('hunter3-shown'));
+      check('R3-M5 ordinary fields like businessName are kept', html.includes('Acme Corp'));
+      const { v, reqs } = await offline(file);
+      const r = await v.evaluate(() => ({
+        cspInHead: !!document.head.querySelector('meta[http-equiv="Content-Security-Policy"]'),
+        scripts: document.scripts.length,
+        priv: getComputedStyle(document.getElementById('priv')).backgroundImage.slice(0, 22),
+      }));
+      check('R3-C1 CSP meta stays in <head> despite a node before <head>', r.cspInHead);
+      check('R3-C1 zero requests offline', reqs.length === 0, reqs.join(', '));
+      check('R3-C1 viewer removed its own <script> (comment data not in the DOM)', r.scripts === 0);
+      check('R3-M6 same-origin asset behind the session is inlined', r.priv.startsWith('url("data:image/png'), r.priv);
+      await v.close(); await p.close();
+    }
+    {
+      const p = await open(A + '/rows2.html', []);
+      const beta = p.locator('tr', { hasText: 'Beta' }).locator('button');
+      const b = await beta.boundingBox();
+      await p.mouse.click(b.x + 5, b.y + 5);
+      await p.locator('#pagepin-root textarea[data-field="draft"]').fill('beta edit');
+      await p.keyboard.press('Control+Enter');
+      await p.evaluate(() => {
+        document.querySelectorAll('.ago').forEach((td, i) => { td.textContent = (i + 7) + ' min ago'; });
+        document.querySelector('#t tbody').insertAdjacentHTML('afterbegin', '<tr><td>Zeta</td><td class="ago">just now</td><td><button>Edit</button></td></tr>');
+      });
+      await p.waitForTimeout(1200);
+      const b2 = await beta.boundingBox();
+      const pin = await p.locator('#pagepin-root .pin[data-id]').boundingBox();
+      check('R3-M3 pin stays on Beta\'s "Edit" after timestamps tick and a row is inserted', Math.abs(pin.y + pin.height - (b2.y + 5)) < 4, `pin ${Math.round(pin.y + pin.height)} vs ${Math.round(b2.y + 5)}`);
+      await p.close();
+    }
+    {
+      const p = await open(A + '/trapout.html', []);
+      const h = await p.locator('#h').boundingBox();
+      await p.mouse.click(h.x + 5, h.y + 5);
+      await p.evaluate(() => { window.__trap = true; document.getElementById('mi').focus(); });
+      const ta = p.locator('#pagepin-root textarea[data-field="draft"]');
+      await ta.click();
+      await p.keyboard.type('hello');
+      check('R3-M4 focusout-based focus trap can\'t steal focus from the composer', (await ta.inputValue()) === 'hello', `value ${JSON.stringify(await ta.inputValue())}, trap fired ${await p.evaluate(() => window.__trapFired)}`);
+      await p.close();
+    }
+    {
+      const p = await open(A + '/spa?p=101', []);
+      const li = await p.locator('li').first().boundingBox();
+      await p.mouse.click(li.x + 5, li.y + 5);
+      await p.locator('#pagepin-root textarea[data-field="draft"]').fill('post 101');
+      await p.keyboard.press('Control+Enter');
+      await p.evaluate(() => history.pushState({}, '', '/spa?p=202'));
+      await p.waitForTimeout(1300);
+      check('R3-M1 ?p=101 and ?p=202 are different pages', await p.locator('#pagepin-root .pin[data-id]').count() === 0);
+      await p.evaluate(() => history.pushState({}, '', '/spa?p=101&utm_source=x'));
+      await p.waitForTimeout(1300);
+      check('R3-M1 tracking params still ignored', await p.locator('#pagepin-root .pin[data-id]').count() === 1);
+      await p.close();
+    }
+    {
+      // minor: delete in tab A vs resolve in tab B on the SAME comment
+      let resurrected = 0;
+      for (let i = 0; i < 3; i++) {
+        const url = A + '/spa-dr' + i;
+        await seed('pagepin:' + url, seedComment('html > body:nth-of-type(1)'));
+        const a = await open(url), b = await open(url);
+        await a.locator('#pagepin-root .pin[data-id]').click();
+        await a.locator('#pagepin-root [data-act="delete"]').click();
+        await b.locator('#pagepin-root .pin[data-id]').click();
+        await Promise.all([a.locator('#pagepin-root [data-act="confirm-delete"]').click(), b.locator('#pagepin-root [data-act="resolve"]').click({ timeout: 3000 }).catch(() => {})]);
+        await a.waitForTimeout(600);
+        if ((await store('pagepin:' + url)).length) resurrected++;
+        await a.close(); await b.close();
+      }
+      check('delete vs resolve on the same comment never resurrects it (3 races)', resurrected === 0, `resurrected ${resurrected}`);
+    }
+    {
+      // migration: a v0.1 array saved under a URL with a hash route is filed under that route
+      const url = A + '/spa-mig#/inbox';
+      await seed('pagepin:' + url, seedComment('html > body:nth-of-type(1)', { id: 'mig1', text: 'legacy' }));
+      const p = await open(A + '/spa-mig');
+      await p.waitForTimeout(300);
+      const all = await sw.evaluate(() => chrome.storage.local.get(null));
+      check('migration files legacy comments under their own route', all['pagepin:c:mig1'] && all['pagepin:c:mig1'].page === url && !all['pagepin:' + url], JSON.stringify(all['pagepin:c:mig1'] && all['pagepin:c:mig1'].page));
+      await p.close();
     }
   } finally {
     await ctx.close();

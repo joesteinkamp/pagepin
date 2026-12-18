@@ -1,6 +1,8 @@
 // Read-only viewer embedded in every export. It is serialized with Function.prototype.toString,
 // so it must be fully self-contained: no closures, no extension APIs.
 globalThis.__pagepinViewer = function pagepinViewer(DATA, CSS) {
+  // Remove our own script element right away so page CSS can't render (and leak) the comment data.
+  if (document.currentScript) document.currentScript.remove();
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const initials = (n) => (n || '?').trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join('').toUpperCase();
   const fmt = (t) => new Date(t).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });

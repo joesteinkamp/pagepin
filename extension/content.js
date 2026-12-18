@@ -128,26 +128,33 @@
   // Each comment is its own storage key ("pagepin:c:<id>", value carries its page), so two tabs
   // never overwrite each other and a delete is a single key removal (no resurrection races).
   const PREFIX = 'pagepin:c:';
-  // Query params that change while you look at the same page (tracking, paging, sorting,
-  // filtering, search-as-you-type, map pans) don't make it a different page.
-  const VOLATILE_PARAM = /^(utm_|fbclid$|gclid$|dclid$|msclkid$|mc_|_ga|_gl$|ref$|source$|page$|p$|pg$|sort|order|dir$|view$|tab$|filter|facet|q$|query$|search$|s$|offset$|start$|limit$|per_page$|cursor$|after$|before$|zoom$|lat$|lng$|lon$|center$|bbox$|ts$|t$)/i;
-  function pageKey() {
-    const params = new URLSearchParams(location.search);
+  const deletedHere = new Set();
+  // Only tracking params are ignored: anything else (?p=123, ?t=topic, ?tab=…) can be the
+  // page's identity. Typed drafts are protected from URL changes separately (checkRoute).
+  const VOLATILE_PARAM = /^(utm_[a-z]+|fbclid|gclid|dclid|gbraid|wbraid|msclkid|mc_cid|mc_eid|_ga|_gl|igshid|yclid|twclid|ttclid|li_fat_id|mkt_tok|_hsenc|_hsmi|si)$/i;
+  function pageKey(href = location.href) {
+    const loc = new URL(href);
+    const params = new URLSearchParams(loc.search);
     const kept = [...params].filter(([k]) => !VOLATILE_PARAM.test(k)).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
     const q = kept.length ? '?' + new URLSearchParams(kept).toString() : '';
-    const h = /^#!?\//.test(location.hash) ? location.hash : ''; // hash routes count as pages
-    return location.origin + location.pathname + q + h;
+    const h = /^#!?\//.test(loc.hash) ? loc.hash : ''; // hash routes count as pages
+    return loc.origin + loc.pathname + q + h;
   }
   async function load() {
     state.key = pageKey();
     const all = await chrome.storage.local.get(null);
-    // Migrate the v0.1/0.2 format (one array per page).
-    const legacyKey = 'pagepin:' + location.origin + location.pathname + location.search + (/^#!?\//.test(location.hash) ? location.hash : '');
-    if (Array.isArray(all[legacyKey])) {
+    // Migrate the v0.1/0.2 format (one array per page) for this origin, each filed under the
+    // page its own URL maps to.
+    const legacy = Object.keys(all).filter((k) => k.startsWith('pagepin:' + location.origin) && Array.isArray(all[k]));
+    if (legacy.length) {
       const put = {};
-      for (const c of all[legacyKey]) put[PREFIX + c.id] = { ...c, page: state.key };
+      for (const k of legacy) {
+        let page;
+        try { page = pageKey(k.slice('pagepin:'.length)); } catch { continue; }
+        for (const c of all[k]) put[PREFIX + c.id] = { ...c, page };
+      }
       await chrome.storage.local.set(put);
-      await chrome.storage.local.remove(legacyKey);
+      await chrome.storage.local.remove(legacy);
       Object.assign(all, put);
     }
     state.comments = Object.entries(all)
@@ -156,16 +163,32 @@
       .sort((a, b) => a.n - b.n || a.createdAt - b.createdAt);
     state.author = all[AUTHOR_KEY] || 'Me';
   }
-  const saveOne = (c) => { c.page = state.key; return chrome.storage.local.set({ [PREFIX + c.id]: c }); };
-  const removeOne = (id) => chrome.storage.local.remove(PREFIX + id);
+  // Deletes leave a tombstone so a concurrent resolve/reply in another tab can't resurrect it.
+  const TOMB = 'pagepin:t:';
+  async function saveOne(c) {
+    c.page = c.page || state.key;
+    const t = await chrome.storage.local.get(TOMB + c.id);
+    if (t[TOMB + c.id]) { state.comments = state.comments.filter((x) => x.id !== c.id); render(); return; }
+    await chrome.storage.local.set({ [PREFIX + c.id]: c });
+  }
+  async function removeOne(id) {
+    await chrome.storage.local.set({ [TOMB + id]: Date.now() });
+    await chrome.storage.local.remove(PREFIX + id);
+  }
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !state.on) return;
     let dirty = false;
     for (const [k, ch] of Object.entries(changes)) {
+      if (k.startsWith(TOMB) && ch.newValue) {
+        const id = k.slice(TOMB.length);
+        const i = state.comments.findIndex((c) => c.id === id);
+        if (i >= 0) { state.comments.splice(i, 1); if (state.openId === id) state.openId = null; dirty = true; }
+        continue;
+      }
       if (!k.startsWith(PREFIX)) continue;
       const id = k.slice(PREFIX.length);
       const i = state.comments.findIndex((c) => c.id === id);
-      if (ch.newValue && ch.newValue.page === state.key) {
+      if (ch.newValue && ch.newValue.page === state.key && !deletedHere.has(id)) {
         if (i >= 0) state.comments[i] = ch.newValue; else state.comments.push(ch.newValue);
         dirty = true;
       } else if (!ch.newValue && i >= 0) {
@@ -190,6 +213,14 @@
       if (t && t !== own) return t;
     }
     return '';
+  }
+  const ctxTokens = (t) => new Set(t.toLowerCase().replace(/\d+/g, '#').split(/[^\p{L}#]+/u).filter((w) => w.length > 1 && w !== '#'));
+  function similarity(a, b) {
+    const A = ctxTokens(a), B = ctxTokens(b);
+    if (!A.size || !B.size) return 0;
+    let n = 0;
+    for (const w of A) if (B.has(w)) n++;
+    return n / (A.size + B.size - n);
   }
   const fingerprint = (el) => ({ tag: el.localName, text: textOf(el), src: el.getAttribute('src') || '', label: labelOf(el), ctx: contextOf(el) });
   const fpMatches = (el, fp) => el.localName === fp.tag && textOf(el) === fp.text && (el.getAttribute('src') || '') === fp.src && labelOf(el) === (fp.label || '');
@@ -254,16 +285,21 @@
     try { el = a.selector ? document.querySelector(a.selector) : null; } catch {}
     const fp = a.fp;
     if (!fp) return el;
-    const ctxOk = (e) => !fp.ctx || contextOf(e) === fp.ctx;
-    if (el && fpMatches(el, fp) && ctxOk(el)) return el;
-    // The selector now points somewhere else (list re-rendered, etc.): look for the original,
-    // preferring a match whose surrounding context is unchanged too.
+    if (el && fpMatches(el, fp) && (!fp.ctx || contextOf(el) === fp.ctx)) return el;
+    // The selector now points somewhere else (list re-rendered, timestamps ticked…): pick the
+    // candidate whose surroundings are most similar (numbers ignored, word overlap).
     if (fp.text || fp.src || fp.label) {
       const cands = [...document.getElementsByTagName(fp.tag)].filter((c) => fpMatches(c, fp) && !host.contains(c));
-      const best = cands.find(ctxOk);
-      if (best) return best;
-      if (el && fpMatches(el, fp)) return el;
       if (cands.length === 1) return cands[0];
+      if (cands.length > 1 && fp.ctx) {
+        let best = null, bestScore = -1, second = -1;
+        for (const c of cands) {
+          const sc = similarity(contextOf(c), fp.ctx);
+          if (sc > bestScore) { second = bestScore; bestScore = sc; best = c; } else if (sc > second) second = sc;
+        }
+        if (best && bestScore >= 0.5 && bestScore > second) return best;
+      }
+      if (el && fpMatches(el, fp)) return el;
     }
     return el; // content changed in place: the selector is still the best guess
   }
@@ -315,7 +351,8 @@
     const target = modals[modals.length - 1] || document.documentElement;
     if (host.parentNode !== target) attach(target);
   }
-  const inUi = (e) => e.composedPath().includes(host);
+  const inUi = (e) => e.composedPath().includes(host)
+    || ((e.type === 'focusin' || e.type === 'focusout') && e.relatedTarget && (e.relatedTarget === host || host.contains(e.relatedTarget)));
   const realTarget = (e) => e.composedPath()[0];
   const q = (sel) => root.querySelector(sel);
 
@@ -435,6 +472,7 @@
     ta.value = '';
     render();
     await saveOne(c);
+    if (pageKey() !== state.key) { toast('Saved on the previous page (the URL changed while you typed)', 4000); checkRoute(); }
   }
 
   async function reply() {
@@ -497,6 +535,7 @@
         if (c) {
           state.comments = state.comments.filter((x) => x.id !== c.id);
           state.openId = null; state.confirmDelete = null;
+          deletedHere.add(c.id);
           render();
           removeOne(c.id);
         }
@@ -608,6 +647,12 @@
   }
   const ro = new ResizeObserver(schedule);
   let tick = 0, modalTick = 0;
+  const everPassword = new WeakSet();
+  const notePasswords = () => document.querySelectorAll('input[type="password" i]').forEach((i) => everPassword.add(i));
+  const pwObserver = new MutationObserver((ms) => {
+    for (const m of ms) if (m.target.localName === 'input' && (m.oldValue || '').toLowerCase() === 'password') everPassword.add(m.target);
+    notePasswords();
+  });
 
   async function toggle() {
     if (state.busy) return;
@@ -617,7 +662,7 @@
         state.on = false; state.mode = false; state.draft = null; state.openId = null; state.confirmDelete = null;
         if (host.hidePopover) { try { host.hidePopover(); } catch {} }
         host.remove();
-        ro.disconnect(); clearInterval(tick); clearInterval(modalTick);
+        ro.disconnect(); clearInterval(tick); clearInterval(modalTick); pwObserver.disconnect();
         globalThis.__pagepinIsolate = null;
         removeEventListener('resize', schedule);
         document.removeEventListener('scroll', schedule, true);
@@ -635,6 +680,8 @@
       if (document.body) ro.observe(document.body);
       tick = setInterval(() => { schedule(); checkRoute(); }, 1000);
       modalTick = setInterval(syncModal, 250);
+      notePasswords();
+      pwObserver.observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true });
       globalThis.__pagepinIsolate = isolate;
       addEventListener('resize', schedule);
       document.addEventListener('scroll', schedule, true);
@@ -686,6 +733,7 @@
       comments: state.comments.map(({ page, ...c }) => c),
       resolveAnchorEl, hostIds: [HOST_ID], uiCss: CSS_ALL,
       viewerSrc: globalThis.__pagepinViewer.toString(), pageUrl: pageUrlForExport(), sha256,
+      wasPassword: (el) => everPassword.has(el) || !!(globalThis.__pagepinEverPassword && globalThis.__pagepinEverPassword.has(el)),
     });
   }
   // Stream the file in chunks to the extension's offscreen document (runtime messages cap at

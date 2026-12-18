@@ -22,11 +22,14 @@ a **single self-contained HTML file**: the page snapshot with every comment bake
 
 Comments are saved per page in `chrome.storage.local` (one key per comment, so several tabs
 on the same page never overwrite each other), and survive reloads. A "page" is origin + path +
-hash route + query string minus volatile params (tracking, paging, sort, filter, search, map
-position), so `?page=2` or a search-as-you-type URL update doesn't hide your comments.
+hash route + query string minus tracking params (`utm_*`, `fbclid`, `gclid`, …), so `?p=123`
+and `?p=456` stay separate pages. If the URL changes while you're typing a comment, your text is
+kept and the comment is filed on the page where you started it (you get a notice). Deletes leave
+a tombstone, so another tab can't bring a deleted thread back.
 
 Each pin is anchored to the element you clicked (plus a relative offset) and a fingerprint of
-it (tag, text, label/src, and the surrounding row's text), so it follows that element when the
+it (tag, text, label/src, and the surrounding row's text, matched by similarity so ticking
+timestamps or counters don't throw it off), so it follows that element when the
 layout reflows or a list re-renders, in the live page and in the export. PagePin also works on
 top of open modal dialogs.
 
@@ -38,7 +41,8 @@ top of open modal dialogs.
   stylesheets are all captured
 - Images (incl. `srcset` density, `blob:` and `<input type=image>`), CSS `url()`/`image-set()`
   assets, external SVG sprites, canvases, video posters and icons, as `data:` URLs
-- Form values frozen, except secrets: passwords, hidden inputs, card / one-time-code fields and
+- Form values frozen, except secrets: password fields (including ones a "show password" toggle
+  turned into text), hidden inputs, card / one-time-code fields, fields named like secrets, and
   CSRF meta tags are dropped. The page URL is saved without its query string.
 - A small read-only viewer: pins, thread popovers, a comments panel, show-resolved / hide-pins
   toggles, **j/k** to step through comments
@@ -54,9 +58,13 @@ top of open modal dialogs.
 4. The export carries a strict **Content-Security-Policy**: only the viewer script (by hash)
    and inline `data:` assets may load. Assets that couldn't be inlined become blank boxes, never
    remote URLs, so opening an export makes **zero network requests** (no beacons, no font-based
-   leaks of comment text).
+   leaks of comment text). Before serializing, the tree is normalized to `html > head, body` so
+   page-placed nodes can't push the CSP out of `<head>`, and the final file is checked to have
+   it there. Remote resource URLs anywhere (attributes, inline styles, `<style>`) are removed
+   by the sanitizer, so the CSP is a second line of defence rather than the only one.
 5. The viewer is inserted last and the final file is re-parsed to prove it holds exactly one
-   script (ours) and nothing the sanitizer would remove.
+   script (ours), the CSP at the top of `<head>`, and nothing the sanitizer would remove. The
+   viewer removes its own script element on load, so the comment data isn't in the DOM.
 6. The file is streamed to an extension-only offscreen document and downloaded by the service
    worker, so the page never gets a handle on it (and exports over 64 MB work).
 
@@ -64,8 +72,9 @@ top of open modal dialogs.
 
 - Content inside other components' shadow DOM isn't captured
 - `<iframe>`/`<object>`/`<embed>` become labelled placeholders; `<audio>` is dropped
-- Assets are fetched without your cookies. An image that needs your session or a page referer
-  (hotlink protection) and can't be read back from the page becomes a blank box of the same size
+- Same-origin assets are fetched with your session (the page could read them anyway);
+  cross-origin assets are fetched without cookies or referer. A cross-origin image that needs
+  either and can't be read back from the page becomes a blank box of the same size
 - Assets over 15 MB are skipped; fonts added only via `new FontFace()` aren't captured
 - On tabs that were already open when PagePin was installed, a page's own window-level
   key handlers can still see keys until the tab is reloaded
@@ -74,9 +83,10 @@ top of open modal dialogs.
 
 ## Permissions
 
-`activeTab` + `scripting` inject the UI only when you click the icon. A ~10-line `early.js`
-runs at `document_start` on every page and does nothing until PagePin is on; it only exists so
-PagePin's keyboard/focus isolation is registered before the page's own handlers. `storage` keeps comments.
+`scripting` injects the UI only when you click the icon. A small `early.js` runs at
+`document_start` on every page: it registers PagePin's keyboard/focus isolation before the
+page's own handlers (inactive until PagePin is on) and notes inputs that were switched from
+`type=password` to text, so those values never reach an export. It sends nothing anywhere. `storage` keeps comments.
 `downloads` + `offscreen` save the export without exposing it to the page. `<all_urls>` host
 access lets the exporter fetch cross-origin CSS, fonts and images to inline them.
 
