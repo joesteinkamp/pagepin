@@ -15,6 +15,7 @@ const A = 'http://127.0.0.1:18811', B = 'http://localhost:18812';
 const types = { '.html': 'text/html', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png' };
 const logB = [];
 const png = fs.readFileSync(path.join(SITE, 'small.png'));
+const BIG = require('crypto').randomBytes(12 * 1024 * 1024); // 6 of these > 64 MiB once base64'd
 
 const servers = [];
 function serveA() {
@@ -22,6 +23,7 @@ function serveA() {
     const u = req.url.split('?')[0];
     let f = path.join(SITE, decodeURIComponent(u));
     if (u.startsWith('/spa')) f = path.join(SITE, 'spa.html');
+    if (u === '/redir') { res.writeHead(302, { location: new URL(req.url, A).searchParams.get('to') }); return res.end(); }
     if (!f.startsWith(SITE) || !fs.existsSync(f) || fs.statSync(f).isDirectory()) { res.writeHead(404); return res.end(); }
     res.writeHead(200, { 'content-type': types[path.extname(f)] || 'application/octet-stream' });
     fs.createReadStream(f).pipe(res);
@@ -37,6 +39,10 @@ function serveB() {
     if (u === '/xo.css') return send('text/css', '@import url("layer2.css") layer(base);\n.isx{background-image:image-set("http://localhost:18812/is.png" 1x)}\n@namespace foo url(http://localhost:18812/ns);');
     if (u === '/layer2.css') return send('text/css', '.lay3{padding:13px}');
     if (u === '/sprite.svg') return send('image/svg+xml', fs.readFileSync(path.join(SITE, 'sprite.svg')));
+    // Beacons: refuse the extension's fetch (Sec-Fetch-Dest: empty), serve real page loads.
+    if (u === '/beacon.png' || u === '/f-ZHE.woff2') return req.headers['sec-fetch-dest'] === 'empty' ? send('text/plain', 'no', 404) : send(u.endsWith('.png') ? 'image/png' : 'font/woff2', png);
+    if (u === '/evilsprite.svg') return send('image/svg+xml', '<svg xmlns="http://www.w3.org/2000/svg"><symbol id="e" viewBox="0 0 10 10"><style>body{background:red!important}</style><rect width="10" height="10" fill="green"/></symbol></svg>');
+    if (u.startsWith('/big/')) return send('image/png', BIG);
     if (u === '/hotlink.png') return (req.headers.referer || '').includes('18811') ? send('image/png', png) : send('text/plain', 'hotlink denied', 403);
     if (/\.png$/.test(u)) return send('image/png', png);
     send('text/plain', 'nf', 404);
@@ -57,7 +63,9 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
   if (!sw) sw = await ctx.waitForEvent('serviceworker');
   const toggle = (url) => sw.evaluate(async (url) => { const tabs = await chrome.tabs.query({}); const t = tabs.filter((x) => x.url === url).pop(); await self.togglePagepin(t.id); }, url);
   const seed = (key, c) => sw.evaluate(([k, v]) => chrome.storage.local.set({ [k]: v }), [key, c]);
-  const store = (key) => sw.evaluate((k) => chrome.storage.local.get(k).then((r) => r[k] || []), key);
+  // Comments are stored one key each ("pagepin:c:<id>") with their page in the value.
+  const store = (key) => sw.evaluate((page) => chrome.storage.local.get(null).then((all) =>
+    Object.entries(all).filter(([k, v]) => k.startsWith('pagepin:c:') && v && v.page === page).map(([, v]) => v)), key.replace(/^pagepin:/, ''));
   async function open(url, comments) {
     if (comments) await seed('pagepin:' + url, comments);
     const p = await ctx.newPage();
@@ -130,10 +138,9 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
       const file = await exportAndCollect(sw, p, OUT);
       const html = fs.readFileSync(file, 'utf8');
       check('M5 no password / CSRF / card number in export', !/hunter2|CSRF-SECRET-123|META-CSRF-456|4111111111111111/.test(html));
-      check('M1 fragment url(#id) kept local', html.includes('url(#c)') && !/leaks\.html#c|same\.css#grad/.test(html));
+      check('M1 fragment url(#id) kept local', /url\((&quot;|"|')?#c/.test(html) && !/leaks\.html#c|same\.css#grad/.test(html));
       const { v, reqs } = await offline(file);
-      const other = reqs.filter((u) => !u.includes('hotlink.png'));
-      check('M2 no network requests offline (except the documented hotlink-protected image)', other.length === 0, other.join(', '));
+      check('M2 zero network requests offline (failed assets become blanks, never remote URLs)', reqs.length === 0, reqs.join(', '));
       const got = await v.evaluate(() => ({
         ord: getComputedStyle(document.querySelector('.ord')).color,
         lay: getComputedStyle(document.getElementById('lay')).color,
@@ -237,6 +244,117 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
       const bar = await t.locator('#pagepin-root .bar').boundingBox();
       check('M9 toolbar stays in the viewport with transformed html', bar && bar.y > 0 && bar.y + bar.height <= 800, bar && `y=${Math.round(bar.y)}`);
       await t.close();
+    }
+
+    // ---- Round 2 ----
+    {
+      const p = await open(A + '/r2.html', seedComment('#h', { text: 'Жук on the headline' }));
+      const live = await p.evaluate(() => ({ pre: document.getElementById('pre').textContent, ta: document.getElementById('ta').value }));
+      const before = logB.length;
+      const file = await exportAndCollect(sw, p, OUT);
+      check('R2-M1 export succeeds with <plaintext> and 6 leading newlines', !!file);
+      const html = fs.readFileSync(file, 'utf8');
+      const sw2 = logB.slice(before);
+      check('R2-C1 redirect hop carries no cookie', !sw2.some((x) => x.u === '/secret.png' && x.cookie.includes('sess=abc')));
+      check('R2-C1 export holds no secret', !html.includes(Buffer.from('SECRET-ACCOUNT-DATA-42').toString('base64')));
+      check('R2-M9 show-password value not exported', !html.includes('hunter2-shown'));
+      check('R2-C3 export carries a strict CSP', /<meta http-equiv="Content-Security-Policy" content="default-src 'none';[^"]*script-src 'sha256-/.test(html));
+      const { v, reqs, errs } = await offline(file);
+      check('R2-C3/M11 zero requests offline (beacon, font leak, background=, escaped url())', reqs.length === 0, reqs.join(', '));
+      const got = await v.evaluate(() => ({ pre: document.getElementById('pre').textContent, ta: document.getElementById('ta').value, bg: getComputedStyle(document.body).backgroundColor }));
+      check('R2-M1 leading newlines preserved in <pre>', got.pre === live.pre, JSON.stringify(got.pre));
+      check('R2-M1 leading newlines preserved in <textarea>', got.ta === live.ta, JSON.stringify(got.ta));
+      check('R2-M10 sprite <style> does not leak into the page', got.bg !== 'rgb(255, 0, 0)', got.bg);
+      check('viewer runs under the CSP', await v.locator('div[style*="2147483647"]').first().locator('.pin').count() === 1, errs.join(';'));
+      await v.close(); await p.close();
+    }
+    {
+      const p = await open(A + '/big.html', seedComment('#h'));
+      const file = await exportAndCollect(sw, p, OUT, 120000);
+      check('R2-M2 export larger than 64 MiB succeeds', !!file && fs.statSync(file).size > 64 * 1024 * 1024, file ? (fs.statSync(file).size / 1048576).toFixed(0) + ' MiB' : 'no file');
+      if (file) fs.unlinkSync(file);
+      await p.close();
+    }
+    {
+      const p = await open(A + '/keys2.html', []);
+      const h = await p.locator('#h').boundingBox();
+      await p.mouse.click(h.x + 5, h.y + 5);
+      const ta = p.locator('#pagepin-root textarea[data-field="draft"]');
+      await ta.click();
+      await p.keyboard.type('jk ok');
+      check('R2-M3 page window-capture shortcuts registered at load can\'t eat keys', (await ta.inputValue()) === 'jk ok' && (await p.evaluate(() => window.__hotj + window.__kd)) === 0, JSON.stringify(await ta.inputValue()));
+      await p.close();
+    }
+    {
+      const p = await open(A + '/modal.html', []);
+      await p.evaluate(() => { window.__trap = true; document.getElementById('mi').focus(); });
+      const h = await p.locator('#h').boundingBox();
+      await p.mouse.click(h.x + 5, h.y + 5);
+      const ta = p.locator('#pagepin-root textarea[data-field="draft"]');
+      await ta.click();
+      await p.keyboard.type('hello');
+      check('R2-M4 focus trap can\'t steal focus from the composer', (await ta.inputValue()) === 'hello');
+      await ta.press('Control+Enter');
+      await p.evaluate(() => { window.__trap = false; document.getElementById('dlg').showModal(); });
+      await p.waitForTimeout(500);
+      if (await p.locator('#pagepin-root .capture').count() === 0) await p.keyboard.press('c'); // ensure comment mode
+      const c = await p.locator('#consent').boundingBox();
+      await p.mouse.click(c.x + 10, c.y + 5);
+      const draft = await p.locator('#pagepin-root textarea[data-field="draft"]').count();
+      check('R2-M5 can comment on an open modal dialog', draft === 1);
+      if (draft) { await p.locator('#pagepin-root textarea[data-field="draft"]').fill('consent copy is vague'); await p.keyboard.press('Control+Enter'); }
+      const file = await exportAndCollect(sw, p, OUT);
+      check('R2-M5 export works while a modal is open', !!file && fs.readFileSync(file, 'utf8').includes('consent copy is vague'));
+      await p.close();
+    }
+    {
+      const p = await open(A + '/rows.html', []);
+      const beta = p.locator('tr', { hasText: 'Beta' }).locator('button');
+      const b = await beta.boundingBox();
+      await p.mouse.click(b.x + 5, b.y + 5);
+      await p.locator('#pagepin-root textarea[data-field="draft"]').fill('beta edit');
+      await p.keyboard.press('Control+Enter');
+      await p.evaluate(() => document.querySelector('#t tbody').insertAdjacentHTML('afterbegin', '<tr><td>Zeta</td><td><button>Edit</button></td></tr>'));
+      await p.waitForTimeout(1200);
+      const b2 = await beta.boundingBox();
+      const pin = await p.locator('#pagepin-root .pin[data-id]').boundingBox();
+      check('R2-M7 pin stays on Beta\'s "Edit" when a row is inserted above', Math.abs(pin.y + pin.height - (b2.y + 5)) < 4, `pin ${Math.round(pin.y + pin.height)} vs ${Math.round(b2.y + 5)}`);
+      await p.close();
+    }
+    {
+      const p = await open(A + '/spa-c', []);
+      const li = await p.locator('li').first().boundingBox();
+      await p.mouse.click(li.x + 5, li.y + 5);
+      await p.locator('#pagepin-root textarea[data-field="draft"]').fill('half-typed');
+      await p.evaluate(() => history.replaceState({}, '', '?page=2'));
+      await p.waitForTimeout(1500);
+      check('R2-M6 replaceState(?page=2) keeps the draft', (await p.locator('#pagepin-root textarea[data-field="draft"]').count()) === 1 && (await p.locator('#pagepin-root textarea[data-field="draft"]').inputValue()) === 'half-typed');
+      await p.keyboard.press('Control+Enter');
+      await p.waitForTimeout(300);
+      check('R2-M6 volatile query params don\'t change the page key', (await store('pagepin:' + A + '/spa-c')).length === 1);
+      await p.close();
+    }
+    {
+      // R2-M8: delete in tab A while tab B posts, several times.
+      let resurrected = 0, lost = 0;
+      for (let i = 0; i < 4; i++) {
+        const url = A + '/spa-race' + i;
+        await seed('pagepin:' + url, seedComment('html > body:nth-of-type(1)'));
+        const a = await open(url), b = await open(url);
+        await a.locator('#pagepin-root .pin[data-id]').click();
+        await a.locator('#pagepin-root [data-act="delete"]').click();
+        await b.keyboard.press('c');
+        const li = await b.locator('li').nth(2).boundingBox();
+        await b.mouse.click(li.x + 5, li.y + 5);
+        await b.locator('#pagepin-root textarea[data-field="draft"]').fill('race ' + i);
+        await Promise.all([a.locator('#pagepin-root [data-act="confirm-delete"]').click(), b.keyboard.press('Control+Enter')]);
+        await a.waitForTimeout(500);
+        const texts = (await store('pagepin:' + url)).map((c) => c.text);
+        if (texts.includes('hi')) resurrected++;
+        if (!texts.includes('race ' + i)) lost++;
+        await a.close(); await b.close();
+      }
+      check('R2-M8 no resurrected or lost comments across 4 two-tab races', resurrected === 0 && lost === 0, `resurrected ${resurrected}, lost ${lost}`);
     }
   } finally {
     await ctx.close();

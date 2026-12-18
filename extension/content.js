@@ -108,7 +108,7 @@
   // ---------- state ----------
   const state = {
     on: false, busy: false, mode: false, panel: false, showResolved: true,
-    key: null, comments: [], deleted: new Set(), author: 'Me',
+    key: null, comments: [], author: 'Me',
     openId: null, draft: null, confirmDelete: null, focusPop: false,
   };
 
@@ -125,44 +125,74 @@
   const byId = (id) => state.comments.find((x) => x.id === id);
 
   // ---------- persistence ----------
-  // Keyed per page; hash routes ("#/inbox", "#!/x") count as separate pages. Recomputed on
-  // every load so SPA navigations (pushState) never file comments under the old route.
-  const storeKey = () => {
-    const h = /^#!?\//.test(location.hash) ? location.hash : '';
-    return 'pagepin:' + location.origin + location.pathname + location.search + h;
-  };
+  // Each comment is its own storage key ("pagepin:c:<id>", value carries its page), so two tabs
+  // never overwrite each other and a delete is a single key removal (no resurrection races).
+  const PREFIX = 'pagepin:c:';
+  // Query params that change while you look at the same page (tracking, paging, sorting,
+  // filtering, search-as-you-type, map pans) don't make it a different page.
+  const VOLATILE_PARAM = /^(utm_|fbclid$|gclid$|dclid$|msclkid$|mc_|_ga|_gl$|ref$|source$|page$|p$|pg$|sort|order|dir$|view$|tab$|filter|facet|q$|query$|search$|s$|offset$|start$|limit$|per_page$|cursor$|after$|before$|zoom$|lat$|lng$|lon$|center$|bbox$|ts$|t$)/i;
+  function pageKey() {
+    const params = new URLSearchParams(location.search);
+    const kept = [...params].filter(([k]) => !VOLATILE_PARAM.test(k)).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    const q = kept.length ? '?' + new URLSearchParams(kept).toString() : '';
+    const h = /^#!?\//.test(location.hash) ? location.hash : ''; // hash routes count as pages
+    return location.origin + location.pathname + q + h;
+  }
   async function load() {
-    state.key = storeKey();
-    const got = await chrome.storage.local.get([state.key, AUTHOR_KEY]);
-    state.comments = got[state.key] || [];
-    state.deleted = new Set();
-    state.author = got[AUTHOR_KEY] || 'Me';
+    state.key = pageKey();
+    const all = await chrome.storage.local.get(null);
+    // Migrate the v0.1/0.2 format (one array per page).
+    const legacyKey = 'pagepin:' + location.origin + location.pathname + location.search + (/^#!?\//.test(location.hash) ? location.hash : '');
+    if (Array.isArray(all[legacyKey])) {
+      const put = {};
+      for (const c of all[legacyKey]) put[PREFIX + c.id] = { ...c, page: state.key };
+      await chrome.storage.local.set(put);
+      await chrome.storage.local.remove(legacyKey);
+      Object.assign(all, put);
+    }
+    state.comments = Object.entries(all)
+      .filter(([k, v]) => k.startsWith(PREFIX) && v && v.page === state.key)
+      .map(([, v]) => v)
+      .sort((a, b) => a.n - b.n || a.createdAt - b.createdAt);
+    state.author = all[AUTHOR_KEY] || 'Me';
   }
-  // Read-merge-write so two tabs on the same page don't overwrite each other.
-  async function save() {
-    const key = state.key;
-    const got = await chrome.storage.local.get(key);
-    const theirs = got[key] || [];
-    const mine = new Map(state.comments.map((c) => [c.id, c]));
-    for (const c of theirs) if (!mine.has(c.id) && !state.deleted.has(c.id)) mine.set(c.id, c);
-    state.comments = [...mine.values()].sort((a, b) => a.n - b.n);
-    lastWrite = JSON.stringify(state.comments);
-    await chrome.storage.local.set({ [key]: state.comments });
-  }
-  let lastWrite = '';
+  const saveOne = (c) => { c.page = state.key; return chrome.storage.local.set({ [PREFIX + c.id]: c }); };
+  const removeOne = (id) => chrome.storage.local.remove(PREFIX + id);
   chrome.storage.onChanged.addListener((changes, area) => {
-    if (area !== 'local' || !state.on || !changes[state.key]) return;
-    const nv = changes[state.key].newValue || [];
-    if (JSON.stringify(nv) === lastWrite) return;
-    state.comments = nv.filter((c) => !state.deleted.has(c.id));
-    if (state.openId && !byId(state.openId)) state.openId = null;
-    render();
+    if (area !== 'local' || !state.on) return;
+    let dirty = false;
+    for (const [k, ch] of Object.entries(changes)) {
+      if (!k.startsWith(PREFIX)) continue;
+      const id = k.slice(PREFIX.length);
+      const i = state.comments.findIndex((c) => c.id === id);
+      if (ch.newValue && ch.newValue.page === state.key) {
+        if (i >= 0) state.comments[i] = ch.newValue; else state.comments.push(ch.newValue);
+        dirty = true;
+      } else if (!ch.newValue && i >= 0) {
+        state.comments.splice(i, 1);
+        if (state.openId === id) state.openId = null;
+        dirty = true;
+      }
+    }
+    if (dirty) { state.comments.sort((a, b) => a.n - b.n || a.createdAt - b.createdAt); render(); }
   });
 
   // ---------- anchoring ----------
   const textOf = (el) => (el.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 60);
-  const fingerprint = (el) => ({ tag: el.localName, text: textOf(el), src: el.getAttribute('src') || '' });
-  const fpMatches = (el, fp) => el.localName === fp.tag && textOf(el) === fp.text && (el.getAttribute('src') || '') === fp.src;
+  const labelOf = (el) => el.getAttribute('aria-label') || el.getAttribute('alt') || el.getAttribute('title') || el.getAttribute('name') || el.getAttribute('placeholder') || '';
+  // Context = text of the nearest ancestor that says more than the element itself (e.g. the
+  // table row around an "Edit" button), so repeated labels can be told apart.
+  function contextOf(el) {
+    const own = textOf(el);
+    let a = el.parentElement;
+    for (let i = 0; a && i < 6; i++, a = a.parentElement) {
+      const t = (a.textContent || '').trim().replace(/\s+/g, ' ').slice(0, 120);
+      if (t && t !== own) return t;
+    }
+    return '';
+  }
+  const fingerprint = (el) => ({ tag: el.localName, text: textOf(el), src: el.getAttribute('src') || '', label: labelOf(el), ctx: contextOf(el) });
+  const fpMatches = (el, fp) => el.localName === fp.tag && textOf(el) === fp.text && (el.getAttribute('src') || '') === fp.src && labelOf(el) === (fp.label || '');
 
   function cssPath(el) {
     if (!(el instanceof Element)) return null;
@@ -209,17 +239,33 @@
     };
   }
 
+  // Resolution is cached briefly so pins on changing content (clocks, prices) don't rescan the
+  // whole DOM on every scroll frame.
+  const anchorCache = new WeakMap();
   function resolveAnchorEl(a) {
+    const hit = anchorCache.get(a);
+    if (hit && hit.el && hit.el.isConnected && performance.now() - hit.t < 750) return hit.el;
+    const el = resolveAnchorUncached(a);
+    anchorCache.set(a, { el, t: performance.now() });
+    return el;
+  }
+  function resolveAnchorUncached(a) {
     let el = null;
     try { el = a.selector ? document.querySelector(a.selector) : null; } catch {}
-    if (!a.fp || (el && fpMatches(el, a.fp))) return el;
-    // The selector now points somewhere else (list re-rendered, etc.): look for the original.
-    if (a.fp.text || a.fp.src) {
-      for (const cand of document.getElementsByTagName(a.fp.tag)) {
-        if (fpMatches(cand, a.fp)) return cand;
-      }
+    const fp = a.fp;
+    if (!fp) return el;
+    const ctxOk = (e) => !fp.ctx || contextOf(e) === fp.ctx;
+    if (el && fpMatches(el, fp) && ctxOk(el)) return el;
+    // The selector now points somewhere else (list re-rendered, etc.): look for the original,
+    // preferring a match whose surrounding context is unchanged too.
+    if (fp.text || fp.src || fp.label) {
+      const cands = [...document.getElementsByTagName(fp.tag)].filter((c) => fpMatches(c, fp) && !host.contains(c));
+      const best = cands.find(ctxOk);
+      if (best) return best;
+      if (el && fpMatches(el, fp)) return el;
+      if (cands.length === 1) return cands[0];
     }
-    return el; // content changed in place — the selector is still the best guess
+    return el; // content changed in place: the selector is still the best guess
   }
 
   function pinPos(a) {
@@ -253,12 +299,21 @@
     root.addEventListener('change', onChange);
     ui = { layer: root.querySelector('.layer'), pins: root.querySelector('.pins'), float: root.querySelector('.float') };
   }
-  function attach() {
-    document.documentElement.append(host);
+  function attach(parent = document.documentElement) {
+    if (host.showPopover && host.matches(':popover-open')) { try { host.hidePopover(); } catch {} }
+    parent.append(host);
     if (host.showPopover) {
       host.setAttribute('popover', 'manual');
       try { host.showPopover(); } catch {}
     }
+  }
+  // An open modal <dialog> makes everything outside it inert, our popover included, so live
+  // inside the topmost modal while one is open.
+  function syncModal() {
+    if (!state.on) return;
+    const modals = [...document.querySelectorAll('dialog')].filter((d) => d.matches(':modal'));
+    const target = modals[modals.length - 1] || document.documentElement;
+    if (host.parentNode !== target) attach(target);
   }
   const inUi = (e) => e.composedPath().includes(host);
   const realTarget = (e) => e.composedPath()[0];
@@ -374,10 +429,12 @@
     const text = ta && ta.value.trim();
     if (!text || !state.draft) return;
     const n = state.comments.reduce((m, c) => Math.max(m, c.n), 0) + 1;
-    state.comments.push({ id: uid(), n, text, author: state.author, createdAt: Date.now(), resolved: false, replies: [], anchor: state.draft.anchor });
+    const c = { id: uid(), n, text, author: state.author, createdAt: Date.now(), resolved: false, replies: [], anchor: state.draft.anchor };
+    state.comments.push(c);
     state.draft = null; state.openId = null;
     ta.value = '';
-    await save(); render();
+    render();
+    await saveOne(c);
   }
 
   async function reply() {
@@ -388,7 +445,8 @@
     c.replies = c.replies || [];
     c.replies.push({ text, author: state.author, createdAt: Date.now() });
     ta.value = '';
-    await save(); render();
+    render();
+    await saveOne(c);
   }
 
   function closePop() {
@@ -429,7 +487,7 @@
       case 'close': closePop(); break;
       case 'resolve': {
         const c = byId(state.openId);
-        if (c) { c.resolved = !c.resolved; save().then(render); }
+        if (c) { c.resolved = !c.resolved; render(); saveOne(c); }
         break;
       }
       case 'delete': state.confirmDelete = state.openId; render(); break;
@@ -437,10 +495,10 @@
       case 'confirm-delete': {
         const c = byId(state.confirmDelete);
         if (c) {
-          state.deleted.add(c.id);
           state.comments = state.comments.filter((x) => x.id !== c.id);
           state.openId = null; state.confirmDelete = null;
-          save().then(render);
+          render();
+          removeOne(c.id);
         }
         break;
       }
@@ -494,9 +552,13 @@
 
   // Window-capture listeners run before the page's own handlers on every other node, so the
   // page's shortcuts/routers never see events meant for our UI.
-  const ISOLATE = ['keydown', 'keypress', 'keyup', 'beforeinput', 'input', 'change', 'click', 'dblclick', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'paste', 'copy', 'cut'];
+  // early.js (document_start) registers the same listeners before any page script, so on pages
+  // loaded after install even the page's own window-capture handlers come second.
+  const ISOLATE = ['keydown', 'keypress', 'keyup', 'beforeinput', 'input', 'change', 'click', 'dblclick', 'mousedown', 'mouseup', 'pointerdown', 'pointerup', 'paste', 'copy', 'cut', 'focusin', 'focusout', 'compositionstart', 'compositionupdate', 'compositionend'];
+  const seen = new WeakSet();
   function isolate(e) {
-    if (!state.on) return;
+    if (!state.on || seen.has(e)) return;
+    seen.add(e);
     if (!inUi(e)) {
       if (e.type === 'keydown') onPageKey(e);
       return;
@@ -538,13 +600,14 @@
     }
   }
   async function checkRoute() {
-    if (!state.on || storeKey() === state.key) return;
+    if (!state.on || pageKey() === state.key) return;
+    if (typedText()) return; // finish (or cancel) the comment first; it stays on this page
     state.draft = null; state.openId = null; state.confirmDelete = null;
     await load();
     render();
   }
   const ro = new ResizeObserver(schedule);
-  let tick = 0;
+  let tick = 0, modalTick = 0;
 
   async function toggle() {
     if (state.busy) return;
@@ -554,7 +617,8 @@
         state.on = false; state.mode = false; state.draft = null; state.openId = null; state.confirmDelete = null;
         if (host.hidePopover) { try { host.hidePopover(); } catch {} }
         host.remove();
-        ro.disconnect(); clearInterval(tick);
+        ro.disconnect(); clearInterval(tick); clearInterval(modalTick);
+        globalThis.__pagepinIsolate = null;
         removeEventListener('resize', schedule);
         document.removeEventListener('scroll', schedule, true);
         removeEventListener('popstate', checkRoute);
@@ -566,9 +630,12 @@
       if (!host) mount();
       attach();
       state.on = true;
+      syncModal();
       ro.observe(document.documentElement);
       if (document.body) ro.observe(document.body);
       tick = setInterval(() => { schedule(); checkRoute(); }, 1000);
+      modalTick = setInterval(syncModal, 250);
+      globalThis.__pagepinIsolate = isolate;
       addEventListener('resize', schedule);
       document.addEventListener('scroll', schedule, true);
       addEventListener('popstate', checkRoute);
@@ -597,17 +664,9 @@
   async function exportHtml() {
     const t = toast('Building snapshot…', 0);
     try {
-      const html = await globalThis.__pagepin.buildSnapshot({
-        comments: state.comments,
-        resolveAnchorEl,
-        hostIds: [HOST_ID],
-        uiCss: CSS_ALL,
-        viewerSrc: globalThis.__pagepinViewer.toString(),
-        pageUrl: pageUrlForExport(),
-      });
+      const html = await snapshot();
       const filename = `pagepin-${(location.hostname || 'page').replace(/[^a-z0-9.-]/gi, '_')}-${localStamp()}.html`;
-      // The service worker downloads it, so the page never gets a handle on the file.
-      const res = await chrome.runtime.sendMessage({ type: 'pagepin:download', html, filename });
+      const res = await deliver(html, filename);
       t.remove();
       if (!res || res.error) throw new Error(res ? res.error : 'no response from extension');
       toast(`Exported ${state.comments.length} comment${state.comments.length === 1 ? '' : 's'} · ${(html.length / 1024 / 1024).toFixed(1)} MB`);
@@ -617,8 +676,32 @@
       toast('Export failed: ' + (e && e.message || e), 6000);
     }
   }
-  window.__pagepinBuildSnapshot = () => globalThis.__pagepin.buildSnapshot({
-    comments: state.comments, resolveAnchorEl, hostIds: [HOST_ID], uiCss: CSS_ALL,
-    viewerSrc: globalThis.__pagepinViewer.toString(), pageUrl: pageUrlForExport(),
-  });
+  async function sha256(text) {
+    const r = await chrome.runtime.sendMessage({ type: 'pagepin:sha256', text });
+    if (!r || r.error) throw new Error('hash failed: ' + (r && r.error));
+    return r.hash;
+  }
+  function snapshot() {
+    return globalThis.__pagepin.buildSnapshot({
+      comments: state.comments.map(({ page, ...c }) => c),
+      resolveAnchorEl, hostIds: [HOST_ID], uiCss: CSS_ALL,
+      viewerSrc: globalThis.__pagepinViewer.toString(), pageUrl: pageUrlForExport(), sha256,
+    });
+  }
+  // Stream the file in chunks to the extension's offscreen document (runtime messages cap at
+  // 64 MiB), then have the service worker download the blob. The page never sees the file.
+  async function deliver(html, filename) {
+    const prep = await chrome.runtime.sendMessage({ type: 'pagepin:prepare-download' });
+    if (!prep || prep.error) throw new Error(prep ? prep.error : 'extension unavailable');
+    const port = chrome.runtime.connect({ name: 'pagepin-export' });
+    const url = await new Promise((resolve, reject) => {
+      port.onMessage.addListener((m) => { if (m && m.url) resolve(m.url); });
+      port.onDisconnect.addListener(() => reject(new Error((chrome.runtime.lastError && chrome.runtime.lastError.message) || 'export channel closed')));
+      const CHUNK = 8 * 1024 * 1024;
+      for (let i = 0; i < html.length; i += CHUNK) port.postMessage({ chunk: html.slice(i, i + CHUNK) });
+      port.postMessage({ done: true });
+    });
+    port.disconnect();
+    return chrome.runtime.sendMessage({ type: 'pagepin:download', url, filename });
+  }
 })();

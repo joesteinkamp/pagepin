@@ -13,8 +13,10 @@
   const MAX_PARALLEL = 8;
   const URL_ATTRS = ['href', 'xlink:href', 'src', 'action', 'formaction', 'data', 'poster', 'background', 'ping', 'lowsrc', 'dynsrc', 'cite', 'longdesc', 'manifest', 'codebase', 'to', 'from', 'values', 'by'];
   const NAV_ATTRS = new Set(['href', 'xlink:href', 'action', 'formaction']);
-  const DROP_ELEMENTS = 'script, noscript, template, xmp, noembed, noframes, iframe, frame, object, embed, applet, portal, base, meta[http-equiv], audio, track, source:not(picture > source)';
-  const SECRET_AUTOCOMPLETE = /cc-|one-time-code|current-password|new-password/i;
+  const DROP_ELEMENTS = 'script, noscript, template, xmp, noembed, noframes, plaintext, iframe, frame, object, embed, applet, portal, base, audio, track, source:not(picture > source)';
+  const SECRET_AUTOCOMPLETE = /cc-|one-time-code|password/i;
+  const SECRET_NAME = /pass|pwd|secret|token|otp|cvv|cvc|ssn|pin\b|csrf|nonce/i;
+  const TRANSPARENT = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
   const abs = (u, base) => { try { return new URL(u, base).href; } catch { return null; } };
   const isFragment = (u) => /^\s*#/.test(u);
@@ -43,15 +45,11 @@
       if (!url || !/^(https?|file):/i.test(url)) return Promise.resolve(null);
       const key = (asText ? 'T|' : 'B|') + url;
       if (cache.has(key)) return cache.get(key);
-      let sameOrigin = false;
-      try { sameOrigin = new URL(url).origin === location.origin; } catch {}
-      // Cross-origin assets are fetched without cookies: that is what the page itself got for
-      // SameSite=Lax/Strict cookies, and it keeps a page from using us to read authenticated
-      // cross-site data.
-      const cred = sameOrigin;
+      // The service worker fetches WITHOUT cookies and without the HTTP cache (see background.js).
+      // Anything that needs the user's session is read back from what the page already rendered.
       const p = new Promise((resolve) => {
         queue.push(() => new Promise((done) => {
-          chrome.runtime.sendMessage({ type: 'pagepin:fetch', url, asText, cred }, (res) => {
+          chrome.runtime.sendMessage({ type: 'pagepin:fetch', url, asText }, (res) => {
             done();
             if (chrome.runtime.lastError || !res || res.error) return resolve(null);
             resolve(asText ? res.text : res.dataUrl);
@@ -77,7 +75,7 @@
     await Promise.all([...urls].map(async (u) => {
       const a = abs(u, base);
       const d = a && await fetchAsset(a);
-      map.set(u, d || a);
+      map.set(u, d || 'data:,'); // never leave a remote URL behind
     }));
     const swap = (u) => map.get(u.trim());
     return css
@@ -155,48 +153,102 @@
   }
 
   // ---------------- sanitizer (runs on a DOMParser-parsed tree) ----------------
-  function sanitizeTree(doc, keepIds) {
-    doc.querySelectorAll(DROP_ELEMENTS).forEach((n) => n.remove());
+  // Returns how many dangerous things it removed; 0 means the tree was already safe.
+  function sanitizeTree(doc, { keepIds = [], csp = null } = {}) {
+    let removed = 0;
+    const kill = (n) => { n.remove(); removed++; };
+    doc.querySelectorAll(DROP_ELEMENTS).forEach(kill);
+    doc.querySelectorAll('meta[http-equiv]').forEach((m) => {
+      const ours = csp && m.getAttribute('http-equiv').toLowerCase() === 'content-security-policy' && m.getAttribute('content') === csp;
+      if (!ours) kill(m);
+    });
     doc.querySelectorAll('link').forEach((l) => {
       const rel = (l.getAttribute('rel') || '').toLowerCase();
-      if (!/icon/.test(rel) || !isData(l.getAttribute('href') || '')) l.remove();
+      if (!/icon/.test(rel) || !isData(l.getAttribute('href') || '')) kill(l);
     });
     doc.querySelectorAll('animate, set, animateMotion, animateTransform').forEach((a) => {
-      if (/href/i.test(a.getAttribute('attributeName') || '') || a.localName === 'animateMotion') a.remove();
+      if (/href/i.test(a.getAttribute('attributeName') || '') || a.localName === 'animateMotion') kill(a);
     });
-    for (const id of keepIds) doc.getElementById(id)?.remove();
+    for (const id of keepIds) { const n = doc.getElementById(id); if (n) kill(n); }
+    // Comments are harmless but can hide markup-looking text; drop them (not counted).
+    const tw = doc.createTreeWalker(doc, NodeFilter.SHOW_COMMENT);
+    const comments = [];
+    while (tw.nextNode()) comments.push(tw.currentNode);
+    comments.forEach((c) => c.remove());
     for (const el of doc.querySelectorAll('*')) {
       for (const at of [...el.attributes]) {
         const name = at.name.toLowerCase();
-        if (name.startsWith('on') || name === 'srcdoc' || name === 'formtarget') { el.removeAttribute(at.name); continue; }
+        if (name.startsWith('on') || name === 'srcdoc' || name === 'formtarget' || name === 'ping') { el.removeAttribute(at.name); removed++; continue; }
         if (URL_ATTRS.includes(name)) {
           const proto = protocolOf(at.value);
           const navigates = NAV_ATTRS.has(name) && /^(a|area|form|button|input)$/.test(el.localName);
-          if (proto === 'javascript' || proto === 'vbscript' || (navigates && proto === 'data')) el.removeAttribute(at.name);
+          if (proto === 'javascript' || proto === 'vbscript' || (navigates && proto === 'data')) { el.removeAttribute(at.name); removed++; }
         }
-        if (name === 'http-equiv') el.removeAttribute(at.name);
       }
     }
+    return removed;
   }
 
-  function serializeDoc(doc, standards) {
-    return (standards ? '<!DOCTYPE html>\n' : '') + doc.documentElement.outerHTML;
-  }
-
-  function sanitizeUntilStable(html, standards, keepIds) {
-    let cur = html;
-    for (let i = 0; i < 5; i++) {
-      const doc = new DOMParser().parseFromString(cur, 'text/html');
-      sanitizeTree(doc, keepIds);
-      const next = serializeDoc(doc, standards);
-      if (next === cur) return doc;
-      cur = next;
+  // Chrome's serializer doesn't emit the extra newline after <pre>/<textarea>/<listing>, and the
+  // parser eats one, so compensate before every serialization.
+  function protectLeadingNewlines(doc) {
+    for (const el of doc.querySelectorAll('pre, textarea, listing')) {
+      const f = el.firstChild;
+      if (f && f.nodeType === 3 && f.data.startsWith('\n')) f.data = '\n' + f.data;
     }
-    throw new Error('snapshot did not sanitize to a stable form');
+  }
+
+  function serializeDoc(doc, doctype) {
+    protectLeadingNewlines(doc);
+    return doctype + doc.documentElement.outerHTML;
+  }
+
+  // Emit HTML only once the recipient's parse of it needs no sanitizing at all.
+  function sanitizeToSafeHtml(doc, doctype, opts) {
+    sanitizeTree(doc, opts);
+    for (let i = 0; i < 6; i++) {
+      const html = serializeDoc(doc, doctype);
+      const parsed = new DOMParser().parseFromString(html, 'text/html');
+      if (sanitizeTree(parsed, opts) === 0) return html;
+      doc = parsed;
+    }
+    throw new Error('snapshot did not sanitize to a safe form');
+  }
+
+  // Constant doctypes only (never echo page-controlled strings).
+  function doctypeFor(doc) {
+    if (doc.compatMode === 'BackCompat') return '';
+    const dt = doc.doctype;
+    if (dt && /transitional|frameset/i.test(dt.publicId) && dt.systemId) {
+      return /xhtml/i.test(dt.publicId)
+        ? '<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">\n'
+        : '<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 4.01 Transitional//EN" "http://www.w3.org/TR/html4/loose.dtd">\n';
+    }
+    return '<!DOCTYPE html>\n';
+  }
+
+  // Imported SVG symbols: no styles/scripts, ids prefixed so they can't collide or go global.
+  function scopeSymbol(node, prefix) {
+    node.querySelectorAll('style, script, foreignObject, foreignobject').forEach((n) => n.remove());
+    const ids = new Map();
+    for (const el of [node, ...node.querySelectorAll('[id]')]) {
+      const id = el.getAttribute('id');
+      if (id && el !== node) { ids.set(id, prefix + id); el.setAttribute('id', prefix + id); }
+    }
+    for (const el of [node, ...node.querySelectorAll('*')]) {
+      for (const at of [...el.attributes]) {
+        let v = at.value;
+        v = v.replace(/url\(\s*(['"]?)#([^'")]+)\1\s*\)/g, (a, q, id) => (ids.has(id) ? `url(#${ids.get(id)})` : 'none'));
+        if ((at.name === 'href' || at.name === 'xlink:href') && v.startsWith('#')) v = ids.has(v.slice(1)) ? '#' + ids.get(v.slice(1)) : '';
+        if (/url\(/i.test(v) && !/url\(#/i.test(v)) v = v.replace(/url\([^)]*\)/gi, 'none'); // external refs inside a sprite
+        if (v !== at.value) el.setAttribute(at.name, v);
+      }
+    }
+    return node;
   }
 
   // ---------------- main ----------------
-  NS.buildSnapshot = async function buildSnapshot({ comments, resolveAnchorEl, hostIds, uiCss, viewerSrc, pageUrl }) {
+  NS.buildSnapshot = async function buildSnapshot({ comments, resolveAnchorEl, hostIds, uiCss, viewerSrc, pageUrl, sha256 }) {
     const doc = document;
     const fetchAsset = makeFetcher();
     const marks = [];
@@ -226,6 +278,8 @@
 
     for (const id of hostIds) clone.querySelector('#' + CSS.escape(id))?.remove();
     $$('meta[charset], meta[name*="csrf" i], meta[name*="token" i], meta[name*="nonce" i]').forEach((n) => n.remove());
+    // <plaintext> would swallow everything after it on re-parse; page CSP metas would fight ours.
+    $$('plaintext, meta[http-equiv]').forEach((n) => n.remove());
 
     // Links stay clickable: absolutize them (sanitizer later drops javascript:).
     $$('a[href], area[href]').forEach((a) => {
@@ -242,7 +296,9 @@
       f.removeAttribute('data-pp-field');
       if (!o) return;
       const type = (o.type || '').toLowerCase();
-      const secret = type === 'password' || type === 'hidden' || type === 'file' || SECRET_AUTOCOMPLETE.test(o.getAttribute('autocomplete') || '');
+      const secret = type === 'password' || type === 'hidden' || type === 'file'
+        || SECRET_AUTOCOMPLETE.test(o.getAttribute('autocomplete') || '')
+        || SECRET_NAME.test((o.name || '') + ' ' + (o.id || '')); // e.g. a show-password toggle (type=text)
       if (secret) { f.removeAttribute('value'); if (o.tagName === 'TEXTAREA') f.textContent = ''; return; }
       if (o.tagName === 'TEXTAREA') f.textContent = o.value;
       else if (o.tagName === 'SELECT') [...f.options].forEach((opt, i) => opt.toggleAttribute('selected', !!(o.options[i] && o.options[i].selected)));
@@ -308,8 +364,11 @@
       jobs.push((async () => {
         if (isData(src)) return apply(src);
         const d = (/^blob:/i.test(src) ? null : await fetchAsset(src)) || rasterize(o);
-        if (d) await apply(d);
-        else img.setAttribute('src', src); // last resort: remote URL (not self-contained)
+        if (d) return apply(d);
+        // Never leave a remote URL (it would phone home when the export is opened): keep the box.
+        const r = o.getBoundingClientRect();
+        img.setAttribute('src', TRANSPARENT);
+        if (r.width && r.height) { img.style.width = r.width + 'px'; img.style.height = r.height + 'px'; }
       })());
     });
     $$('picture > source').forEach((s) => s.remove());
@@ -359,16 +418,23 @@
           (clone.querySelector('body') || clone).prepend(svg);
         }
         const id = 'pp-sprite-' + (++spriteN);
-        const node = inert.importNode(sym, true);
+        const node = scopeSymbol(inert.importNode(sym, true), id + '-');
         node.setAttribute('id', id);
         spriteDefs.appendChild(node);
         u.setAttribute('href', '#' + id);
       }));
     });
-    // Inline style="" with url() (any case)
+    // Inline style="": use the parsed, normalized declarations (resolves CSS escapes like \75rl()).
     $$('[style]').forEach((el) => {
-      const s = el.getAttribute('style');
-      if (/url\(|image-set\(/i.test(s)) jobs.push(inlineCssUrls(s, doc.baseURI, fetchAsset).then((x) => el.setAttribute('style', x)));
+      const raw = el.getAttribute('style');
+      const s = el.style.cssText || raw;
+      if (/url\(|image-set\(/i.test(s) || /\\/.test(raw)) jobs.push(inlineCssUrls(s, doc.baseURI, fetchAsset).then((x) => el.setAttribute('style', x)));
+    });
+    // Legacy background="" attributes
+    $$('[background]').forEach((el) => {
+      const h = abs(el.getAttribute('background'), doc.baseURI);
+      const p = !h ? Promise.resolve(null) : isData(h) ? Promise.resolve(h) : fetchAsset(h);
+      jobs.push(p.then((d) => (d ? el.setAttribute('background', d) : el.removeAttribute('background'))));
     });
     // All icons
     $$('link[rel*="icon" i]').forEach((l) => {
@@ -402,7 +468,6 @@
     }
     const meta = inert.createElement('meta');
     meta.setAttribute('charset', 'utf-8');
-    head.prepend(meta);
     if (!clone.querySelector('meta[name="viewport"]')) {
       const vp = inert.createElement('meta');
       vp.setAttribute('name', 'viewport'); vp.setAttribute('content', 'width=device-width, initial-scale=1');
@@ -410,11 +475,8 @@
     }
     clone.setAttribute('data-pagepin-snapshot', '');
 
-    // 7. Sanitize what the recipient's parser will actually build.
-    const standards = doc.compatMode === 'CSS1Compat';
-    const safe = sanitizeUntilStable(serializeDoc(inert, standards), standards, hostIds);
-
-    // 8. Our viewer, appended after sanitizing.
+    // 7. Our viewer script + a CSP that only allows that exact script and inline data. The CSP
+    //    turns any future inlining miss into a broken asset instead of a request home.
     const data = {
       v: 1,
       url: pageUrl,
@@ -424,11 +486,31 @@
       comments: comments.map((c) => ({ ...c, anchor: { rx: c.anchor.rx, ry: c.anchor.ry, x: c.anchor.x, y: c.anchor.y } })),
     };
     const jsonSafe = (v) => JSON.stringify(v).replace(/</g, '\\u003c');
-    const s = safe.createElement('script');
-    s.textContent = `(${viewerSrc})(${jsonSafe(data)}, ${jsonSafe(uiCss)});`;
-    (safe.body || safe.documentElement).appendChild(s);
+    const scriptText = `(${viewerSrc})(${jsonSafe(data)}, ${jsonSafe(uiCss)});`;
+    const csp = `default-src 'none'; img-src data:; font-src data:; media-src data:; style-src 'unsafe-inline' data:; script-src 'sha256-${await sha256(scriptText)}'; form-action 'none'; base-uri 'none'`;
+    const cspMeta = inert.createElement('meta');
+    cspMeta.setAttribute('http-equiv', 'Content-Security-Policy');
+    cspMeta.setAttribute('content', csp);
+    head.prepend(cspMeta);
+    head.prepend(meta); // charset first, CSP right after
+
+    // 8. Sanitize what the recipient's parser will actually build.
+    const doctype = doctypeFor(doc);
+    const opts = { keepIds: hostIds, csp };
+    let html = sanitizeToSafeHtml(inert, doctype, opts);
+
+    // 9. Insert the viewer textually, then prove the result: exactly one script (ours) and
+    //    nothing else the sanitizer would touch.
+    const at = html.lastIndexOf('</body>');
+    if (at < 0) throw new Error('snapshot has no body');
+    html = html.slice(0, at) + '<script>' + scriptText + '</script>' + html.slice(at);
+    const verify = new DOMParser().parseFromString(html, 'text/html');
+    const scripts = verify.querySelectorAll('script');
+    if (scripts.length !== 1 || scripts[0].textContent !== scriptText) throw new Error('viewer script did not survive intact');
+    scripts[0].remove();
+    if (sanitizeTree(verify, opts) !== 0) throw new Error('snapshot failed final safety check');
 
     const banner = `<!-- Saved by PagePin from ${pageUrl.replace(/--/g, '%2D%2D').replace(/>/g, '%3E')} on ${new Date().toISOString()} -->`;
-    return (standards ? '<!DOCTYPE html>\n' : '') + banner + '\n' + safe.documentElement.outerHTML;
+    return doctype + banner + '\n' + html.slice(doctype.length);
   };
 })();

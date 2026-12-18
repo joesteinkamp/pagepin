@@ -55,10 +55,11 @@ function mimeFor(url, header) {
   return EXT_MIME[ext] || type || 'application/octet-stream';
 }
 
-async function fetchAsset(url, asText, cred) {
-  // Credentials only for URLs the page itself loaded (or same-origin) — never let a page use
-  // the extension to read authenticated cross-site data it couldn't read itself.
-  const res = await fetch(url, { credentials: cred ? 'include' : 'omit', cache: 'force-cache', redirect: 'follow' });
+async function fetchAsset(url, asText) {
+  // Never send cookies and never touch the HTTP cache: a page must not be able to use the
+  // extension to read authenticated data (directly, via a redirect, or via a cached response).
+  // Anything that needs the user's session is read back from what the page already rendered.
+  const res = await fetch(url, { credentials: 'omit', cache: 'no-store', redirect: 'follow', referrerPolicy: 'no-referrer' });
   if (!res.ok) throw new Error('HTTP ' + res.status);
   const len = Number(res.headers.get('content-length') || 0);
   if (len > MAX_ASSET_BYTES) throw new Error('asset too large');
@@ -69,33 +70,41 @@ async function fetchAsset(url, asText, cred) {
 }
 
 // ---- downloads via an offscreen document (service workers can't create blob URLs) ----
-async function ensureOffscreen() {
-  const has = await chrome.offscreen.hasDocument();
-  if (!has) {
-    await chrome.offscreen.createDocument({ url: 'offscreen.html', reasons: ['BLOBS'], justification: 'Create a blob URL for the exported HTML file' });
+// The content script streams the HTML in chunks over a port straight to the offscreen document
+// (runtime messages cap at 64 MiB), gets back a blob: URL, and asks us to download it.
+let offscreenReady = null;
+function ensureOffscreen() {
+  if (!offscreenReady) {
+    offscreenReady = (async () => {
+      if (!(await chrome.offscreen.hasDocument())) {
+        await chrome.offscreen.createDocument({ url: 'offscreen.html', reasons: ['BLOBS'], justification: 'Assemble the exported HTML file as a blob for chrome.downloads' });
+      }
+    })().catch((e) => { offscreenReady = null; throw e; });
   }
+  return offscreenReady;
 }
-async function download(html, filename) {
-  await ensureOffscreen();
-  const { url } = await chrome.runtime.sendMessage({ target: 'pagepin-offscreen', type: 'blob', html });
-  try {
-    const id = await chrome.downloads.download({ url, filename, saveAs: false, conflictAction: 'uniquify' });
-    return { id };
-  } finally {
-    setTimeout(() => chrome.runtime.sendMessage({ target: 'pagepin-offscreen', type: 'revoke', url }).catch(() => {}), 60000);
-  }
+
+async function sha256(text) {
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return toBase64(buf);
 }
+
+const OWN_BLOB = `blob:chrome-extension://${chrome.runtime.id}/`;
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || msg.target === 'pagepin-offscreen') return;
   // Only our own content scripts (running in a tab) may use these.
   if (sender.id !== chrome.runtime.id || !sender.tab) return;
-  if (msg.type === 'pagepin:fetch') {
-    fetchAsset(msg.url, msg.asText, !!msg.cred).then(sendResponse).catch((e) => sendResponse({ error: String(e && e.message || e) }));
-    return true;
-  }
+  const reply = (p) => { p.then(sendResponse).catch((e) => sendResponse({ error: String(e && e.message || e) })); return true; };
+  if (msg.type === 'pagepin:fetch') return reply(fetchAsset(msg.url, msg.asText));
+  if (msg.type === 'pagepin:sha256') return reply(sha256(msg.text).then((hash) => ({ hash })));
+  if (msg.type === 'pagepin:prepare-download') return reply(ensureOffscreen().then(() => ({ ok: true })));
   if (msg.type === 'pagepin:download') {
-    download(msg.html, msg.filename).then(sendResponse).catch((e) => sendResponse({ error: String(e && e.message || e) }));
-    return true;
+    if (typeof msg.url !== 'string' || !msg.url.startsWith(OWN_BLOB)) return reply(Promise.reject(new Error('bad download url')));
+    return reply((async () => {
+      const id = await chrome.downloads.download({ url: msg.url, filename: msg.filename, saveAs: false, conflictAction: 'uniquify' });
+      setTimeout(() => chrome.runtime.sendMessage({ target: 'pagepin-offscreen', type: 'revoke', url: msg.url }).catch(() => {}), 120000);
+      return { id };
+    })());
   }
 });

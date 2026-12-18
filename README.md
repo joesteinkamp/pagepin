@@ -20,9 +20,15 @@ a **single self-contained HTML file**: the page snapshot with every comment bake
 | All comments, your name | List button in the toolbar |
 | Export | **Done · Export HTML** → downloads `pagepin-<host>-<date>.html` |
 
-Comments are saved per URL in `chrome.storage.local`, so they survive reloads. Each pin is
-anchored to the element you clicked (plus a relative offset), so it follows that element
-when the layout reflows, in the live page and in the export.
+Comments are saved per page in `chrome.storage.local` (one key per comment, so several tabs
+on the same page never overwrite each other), and survive reloads. A "page" is origin + path +
+hash route + query string minus volatile params (tracking, paging, sort, filter, search, map
+position), so `?page=2` or a search-as-you-type URL update doesn't hide your comments.
+
+Each pin is anchored to the element you clicked (plus a relative offset) and a fingerprint of
+it (tag, text, label/src, and the surrounding row's text), so it follows that element when the
+layout reflows or a list re-renders, in the live page and in the export. PagePin also works on
+top of open modal dialogs.
 
 ## What the export contains
 
@@ -45,23 +51,32 @@ when the layout reflows, in the live page and in the export.
 3. The result is serialized, **re-parsed with `DOMParser` and sanitized until stable**, so the
    sanitizer judges exactly the tree the recipient's browser will build (`</style>` breakouts,
    `java&#9;script:` URLs, declarative shadow DOM, `<xmp>`, doctype tricks are all covered by tests).
-4. Only then is the viewer script added. The file is downloaded by the extension, so the page
-   never gets a handle on it.
+4. The export carries a strict **Content-Security-Policy**: only the viewer script (by hash)
+   and inline `data:` assets may load. Assets that couldn't be inlined become blank boxes, never
+   remote URLs, so opening an export makes **zero network requests** (no beacons, no font-based
+   leaks of comment text).
+5. The viewer is inserted last and the final file is re-parsed to prove it holds exactly one
+   script (ours) and nothing the sanitizer would remove.
+6. The file is streamed to an extension-only offscreen document and downloaded by the service
+   worker, so the page never gets a handle on it (and exports over 64 MB work).
 
 ### Known limits
 
 - Content inside other components' shadow DOM isn't captured
 - `<iframe>`/`<object>`/`<embed>` become labelled placeholders; `<audio>` is dropped
-- An image the extension can't re-fetch or read back (e.g. hotlink-protected, cross-origin, no
-  CORS) keeps its remote URL, so the export will request it when opened
+- Assets are fetched without your cookies. An image that needs your session or a page referer
+  (hotlink protection) and can't be read back from the page becomes a blank box of the same size
 - Assets over 15 MB are skipped; fonts added only via `new FontFace()` aren't captured
-- A page's own *window*-level capture key handlers registered before PagePin can still see keys
+- On tabs that were already open when PagePin was installed, a page's own window-level
+  key handlers can still see keys until the tab is reloaded
 - Pins re-anchor by element fingerprint (tag + text/src); if the element's content changes *and*
   its position in the DOM changes, the pin falls back to where it was placed
 
 ## Permissions
 
-`activeTab` + `scripting` inject the UI only when you click the icon. `storage` keeps comments.
+`activeTab` + `scripting` inject the UI only when you click the icon. A ~10-line `early.js`
+runs at `document_start` on every page and does nothing until PagePin is on; it only exists so
+PagePin's keyboard/focus isolation is registered before the page's own handlers. `storage` keeps comments.
 `downloads` + `offscreen` save the export without exposing it to the page. `<all_urls>` host
 access lets the exporter fetch cross-origin CSS, fonts and images to inline them.
 

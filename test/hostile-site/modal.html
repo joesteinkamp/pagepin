@@ -1,0 +1,9 @@
+<!doctype html><html><head><title>modal</title></head><body>
+<h1 id="h">Behind the modal</h1>
+<div id="menu"><button id="mi">Menu item</button></div>
+<dialog id="dlg"><p id="consent">We use cookies. Accept?</p><button id="ok">OK</button></dialog>
+<script>
+// focus-trap pattern: keep focus inside #menu while it's "open"
+window.__trap = false;
+document.addEventListener('focusin', e => { if (window.__trap && !document.getElementById('menu').contains(e.target)) document.getElementById('mi').focus(); });
+</script></body></html>
