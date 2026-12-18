@@ -1,0 +1,3 @@
+@import url("imported.css");
+body { font-family: sans-serif; margin: 24px; }
+.hero { width: 200px; height: 50px; background: url("pic.svg") no-repeat; }
