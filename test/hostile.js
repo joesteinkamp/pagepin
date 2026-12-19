@@ -45,6 +45,7 @@ function serveB() {
     if (u === '/r5x.css') return send('text/css', '.a{a:"\f } .x { b: "/*"; }\n#h{background-image:url(/*c*/"http://localhost:18812/r5-leak-ff")}\n.c{c:"*/"}\n#h{border-image:url("http://localhost:18812/r5-leak-\\\nnl")}\n#h{list-style-image:url("http://localhost:18812/r5-leak-eof');
     if (u === '/r6ns.css') return send('text/css', '@namespace /* " */ {} #h { background-image: url("http://localhost:18812/r6-leak-ns") } /* " */ ;');
     if (u === '/r6sprite.svg') return send('image/svg+xml', '<svg xmlns="http://www.w3.org/2000/svg"><g id="icon"><rect width="10" height="10"/><DIV xmlns="http://www.w3.org/1999/xhtml" data-pp-popover="" popover="manual">R6SPRITESPOOF</DIV><DIV xmlns="http://www.w3.org/1999/xhtml"><STYLE>#h{background-image:url(http://localhost:18812/r6-leak-sprite)}</STYLE></DIV><svg:STYLE xmlns:svg="http://www.w3.org/2000/svg">#h{outline:9px solid red;background-image:url(http://localhost:18812/r6-leak-sprite2)}</svg:STYLE></g></svg>');
+    if (u === '/r7ns.css') return send('text/css', '@\\6e amespace x url(a"b); #h{background-image:image-set("http://localhost:18812/r7-leak-ns?a=\'" 1x)}');
     if (u === '/layer2.css') return send('text/css', '.lay3{padding:13px}');
     if (u === '/sprite.svg') return send('image/svg+xml', fs.readFileSync(path.join(SITE, 'sprite.svg')));
     // Beacons: refuse the extension's fetch (Sec-Fetch-Dest: empty), serve real page loads.
@@ -680,6 +681,68 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
       const p = await open(A + '/' + page, []);
       const file = await exportFresh(p);
       check(`R6-10 ${what} do not crash the export`, !!file, JSON.stringify(await toastText(p)));
+      await p.close();
+    }
+    // ---- Round 7 (verify 2026-12-19, P1-P7) ----
+    {
+      const thread = Array.from({ length: 40 }, (_, i) => ({ text: 'reply ' + i, author: 'R', createdAt: Date.now() }));
+      const p = await open(A + '/r7.html', [...seedComment('#h', { replies: thread }), ...seedComment('#far', { id: 'bbb', n: 2, text: 'far one' })]);
+      const file = await exportFresh(p);
+      check('R7 export succeeds', !!file, JSON.stringify(await toastText(p)));
+      if (file) {
+        const html = fs.readFileSync(file, 'utf8');
+        check('R7-P5 card-named fields are not exported', !/r7card4242/.test(html), (html.match(/r7card4242\w/g) || []).join(' '));
+        check('R7-P6 escaped @namespace with a bad url() cannot hide a remote URL', !/r7-leak/.test(html));
+        check('R7-P4 a </style> or SVG-style breakout cannot plant viewer markers', !/<div[^>]*id="r7fake2?"[^>]*data-pp-|<div[^>]*data-pp-[^>]*id="r7fake2?"/.test(html));
+        check('R7-P7 a canvas exported as an image has alt text', /<img[^>]*id="cv"[^>]*alt=|<img[^>]*alt=[^>]*id="cv"/.test(html));
+        const lum = (rgb) => { const [r, g, b] = rgb.match(/\d+(\.\d+)?/g).slice(0, 3).map(Number).map((c) => { c /= 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4; }); return 0.2126 * r + 0.7152 * g + 0.0722 * b; };
+        const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
+        for (const w of [390, 768, 1280]) {
+          const v = await ctx.newPage();
+          await v.setViewportSize({ width: w, height: 800 });
+          await v.goto('file://' + file);
+          await v.waitForTimeout(500);
+          if (w === 1280) {
+            const ph = await v.evaluate(() => { const e = document.getElementById('emb'); const cs = getComputedStyle(e); return { c: cs.color, b: cs.backgroundColor }; });
+            check('R7-P7 iframe placeholder text meets 4.5:1', ratio(ph.c, ph.b) >= 4.5, `${ph.c} on ${ph.b} = ${ratio(ph.c, ph.b).toFixed(2)}`);
+          }
+          await v.locator('.pin[data-id="aaa"], .pin').first().evaluate((n) => n.click());
+          await v.waitForTimeout(400);
+          const g = await v.evaluate(() => {
+            const deep = (sel) => { const out = []; const walk = (r) => { r.querySelectorAll(sel).forEach((n) => out.push(n)); r.querySelectorAll('*').forEach((n) => n.shadowRoot && walk(n.shadowRoot)); }; walk(document); return out; };
+            const pop = deep('.pop')[0], btn = deep('.open-btn')[0];
+            const r = pop && pop.getBoundingClientRect();
+            const b = btn && btn.getClientRects().length ? btn.getBoundingClientRect() : null;
+            const hit = r && document.elementFromPoint(r.left + r.width / 2, r.top + Math.min(40, r.height / 2));
+            return { top: r && r.top, bottom: r && r.bottom, h: innerHeight, overlap: !!(r && b && b.left < r.right && b.right > r.left && b.top < r.bottom && b.bottom > r.top),
+              popHidden: !!(hit && hit.id === 'pop'), emoji: !!(btn && /\u{1F4AC}/u.test(btn.textContent)), svg: !!(btn && btn.querySelector('svg')) };
+          });
+          check(`R7-P1 a 40-reply thread fits the viewport in the exported viewer at ${w}px`, g.bottom != null && g.top >= 0 && g.bottom <= g.h, JSON.stringify(g));
+          check(`R7-P2 a captured page popover does not cover the viewer's popover at ${w}px`, g.bottom != null && !g.popHidden, JSON.stringify(g));
+          if (w === 390) {
+            check('R7-P3 at 390px the comments pill does not cover an open popover', !g.overlap, JSON.stringify(g));
+            await v.locator('[data-act="close"]').first().evaluate((n) => n.click()).catch(() => {});
+            await v.waitForTimeout(200);
+            const pill = await v.evaluate(() => { const deep = (r) => r.querySelector('.open-btn') || [...r.querySelectorAll('*')].map((n) => n.shadowRoot && deep(n.shadowRoot)).find(Boolean); const b = deep(document); return b ? { emoji: /\u{1F4AC}/u.test(b.textContent), svg: !!b.querySelector('svg') } : null; });
+            check('R7-P3 the comments pill uses an inline SVG icon, not an emoji', pill && !pill.emoji && pill.svg, JSON.stringify(pill));
+          }
+          if (w === 1280) {
+            // The warning must render as a warning (not the muted grey of the lines around it) and meet 4.5:1 in both schemes.
+            for (const scheme of ['light', 'dark']) {
+              await v.emulateMedia({ colorScheme: scheme });
+              await v.waitForTimeout(200);
+              const wc = await v.evaluate(() => { const deep = (r, s) => r.querySelector(s) || [...r.querySelectorAll('*')].map((n) => n.shadowRoot && deep(n.shadowRoot, s)).find(Boolean); const e = deep(document, '.warn'), m = deep(document, '.panel .sub:not(.warn)'); if (!e || !m) return null; let bg = 'rgba(0, 0, 0, 0)', n = e; while (n && /rgba\(0, 0, 0, 0\)|transparent/.test(bg)) { bg = getComputedStyle(n).backgroundColor; n = n.parentElement || (n.getRootNode() && n.getRootNode().host); } return { c: getComputedStyle(e).color, m: getComputedStyle(m).color, bg }; });
+              check(`R7-P7 the lost-asset line is a distinct warning colour meeting 4.5:1 (${scheme})`, !!wc && wc.c !== wc.m && ratio(wc.c, wc.bg) >= 4.5, wc ? `${wc.c} (muted ${wc.m}) on ${wc.bg} = ${ratio(wc.c, wc.bg).toFixed(2)}` : 'no .warn');
+            }
+          }
+          await v.close();
+        }
+        const { v, reqs } = await offline(file);
+        const fake = await v.evaluate(() => ['r7fake', 'r7fake2'].some((id) => { const e = document.getElementById(id); return e && (e.hasAttribute('data-pp-anchor') || e.matches(':popover-open')); }));
+        check('R7-P4 no planted element is anchored or opened in the viewer', !fake);
+        check('R7 zero requests offline', reqs.length === 0, reqs.join(', '));
+        await v.close();
+      }
       await p.close();
     }
   } finally {

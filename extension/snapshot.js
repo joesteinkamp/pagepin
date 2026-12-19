@@ -17,7 +17,7 @@
   const DSD = 'template[shadowrootmode="open" i]';
   const DROP_ELEMENTS = 'script, noscript, template:not([shadowrootmode="open" i]), xmp, noembed, noframes, plaintext, iframe, frame, object, embed, applet, portal, base, audio, track, source:not(picture > source)';
   const SECRET_AUTOCOMPLETE = /cc-|one-time-code|password/i;
-  const SECRET_TOKENS = new Set(['pass', 'password', 'passwd', 'passcode', 'pwd', 'pw', 'secret', 'token', 'otp', 'totp', 'mfa', 'cvv', 'cvc', 'csc', 'ssn', 'pin', 'csrf', 'xsrf', 'nonce', 'apikey', 'key']);
+  const SECRET_TOKENS = new Set(['pass', 'password', 'passwd', 'passcode', 'pwd', 'pw', 'secret', 'token', 'otp', 'totp', 'mfa', 'cvv', 'cvc', 'csc', 'ssn', 'pin', 'csrf', 'xsrf', 'nonce', 'apikey', 'key', 'card', 'cc', 'ccnum', 'cardnumber', 'cardno', 'creditcard', 'pan', 'iban', 'cvv2', 'cid', 'expiry', 'exp']);
   const tokensOf = (str) => String(str).replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
   const looksSecret = (el) => tokensOf((el.name || '') + ' ' + (el.id || '')).some((t) => SECRET_TOKENS.has(t));
   const TRANSPARENT = 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
@@ -299,7 +299,16 @@
         if (name === 'import') return true;
         if (name === 'namespace' && braces === 0 && !stack.length) { // top-level statement: its URL isn't a load
           while (i < n && t[i] !== ';' && t[i] !== '{') {
-            if (t[i] === '/' && t[i + 1] === '*') { const e = t.indexOf('*/', i + 2); i = e < 0 ? n : e + 2; } else if (t[i] === '"' || t[i] === "'") string(); else if (t[i] === '\\') escape(); else i++;
+            if (t[i] === '/' && t[i + 1] === '*') { const e = t.indexOf('*/', i + 2); i = e < 0 ? n : e + 2; } else if (t[i] === '"' || t[i] === "'") string();
+            else if (isName(t[i]) || validEsc(i)) {
+              // An unquoted url( here is one token up to ")": a quote or "(" inside makes it a
+              // bad-url whose end we'd have to guess, so don't (`\6e amespace x url(a"b)`).
+              if (ident().toLowerCase() === 'url' && t[i] === '(') {
+                i++;
+                while (/[ \t\n]/.test(t[i] || '')) i++;
+                if (t[i] !== '"' && t[i] !== "'") { while (i < n && t[i] !== ')') { if (t[i] === '"' || t[i] === "'" || t[i] === '(') return true; if (t[i] === '\\') escape(); else i++; } i++; }
+              }
+            } else if (t[i] === '\\') escape(); else i++;
           }
           i++;
         }
@@ -488,14 +497,16 @@
     // Marks live on the copy only, under names the page can't know. Page-placed data-pp-* attributes
     // go first: the viewer reads data-pp-anchor and data-pp-popover.
     for (const el of clone.querySelectorAll('*')) for (const at of [...el.attributes]) if (/^data-pp-/i.test(at.name)) el.removeAttribute(at.name);
-    const M = Object.fromEntries(['sheet', 'img', 'canvas', 'field', 'frame', 'modal'].map((k) => [k, `data-pp-${k}-${nonce}`]));
+    const M = Object.fromEntries(['sheet', 'img', 'canvas', 'field', 'frame', 'modal', 'popover', 'anchor'].map((k) => [k, `data-pp-${k}-${nonce}`]));
     const markAll = (list, k) => list.forEach((o, i) => { const c = o && twinOf.get(o); if (c) c.setAttribute(M[k], i); });
     markAll(sheets.map((s) => s.ownerNode), 'sheet');
     markAll(imgs, 'img'); markAll(canv, 'canvas'); markAll(fields, 'field'); markAll(frames, 'frame'); markAll(modals, 'modal');
-    popovers.forEach((o) => twinOf.get(o)?.setAttribute('data-pp-popover', ''));
+    // The viewer's markers travel under nonce names too: a </style> breakout re-parses into
+    // elements carrying whatever data-pp-* the page wrote, and those must not reach the viewer.
+    popovers.forEach((o) => twinOf.get(o)?.setAttribute(M.popover, ''));
     for (const [el, id] of anchors) {
       const c = el && twinOf.get(el);
-      if (c) c.setAttribute('data-pp-anchor', ((c.getAttribute('data-pp-anchor') || '') + ' ' + id).trim());
+      if (c) c.setAttribute(M.anchor, ((c.getAttribute(M.anchor) || '') + ' ' + id).trim());
     }
     // Elements the HTML parser can't produce (createElementNS(html, 'INPUT') and the like) would turn
     // into real ones in the recipient's browser while skipping every selector below.
@@ -528,6 +539,8 @@
     inert = work;
     for (let t; (t = clone.querySelector(`template[${WRAP}]`));) { t.parentNode.insertBefore(t.content, t); dropNode(t); } // outer first, exposing inner ones
     const $$ = (sel) => [...clone.querySelectorAll(sel)];
+    // The re-parse can build elements from page text (a breakout); only our nonce marks are ours.
+    for (const el of $$('*')) for (const at of [...el.attributes]) if (/^data-pp-/i.test(at.name) && !at.name.endsWith('-' + nonce)) el.removeAttribute(at.name);
     // Any <template> still in the tree was inert on the page (a parsed declarative root would
     // already be a shadow root): it rendered nothing, and its content skips every pass below.
     $$('template').forEach(dropNode);
@@ -586,6 +599,7 @@
         const img = inert.createElement('img');
         img.setAttribute('src', o.toDataURL());
         for (const at of c.attributes) img.setAttribute(at.name, at.value);
+        if (!img.hasAttribute('alt')) img.setAttribute('alt', c.getAttribute('aria-label') || '');
         const r = o.getBoundingClientRect();
         img.style.width = r.width + 'px'; img.style.height = r.height + 'px';
         c.replaceWith(img);
@@ -662,8 +676,8 @@
       let where = '';
       try { where = new URL(o.getAttribute('src') || o.getAttribute('data') || '', doc.baseURI).hostname; } catch {}
       const ph = inert.createElement('div');
-      ph.setAttribute('style', `${f.getAttribute('style') || ''};display:${/inline/.test(cs.display) ? 'inline-flex' : 'flex'};align-items:center;justify-content:center;background:#f1f1f4;color:#777;font:12px system-ui;border:1px dashed #ccc;box-sizing:border-box;overflow:hidden;width:${o.offsetWidth}px;height:${o.offsetHeight}px;max-width:100%${cs.visibility === 'hidden' ? ';visibility:hidden' : ''}`);
-      for (const k of ['class', 'id', 'data-pp-anchor']) if (f.hasAttribute(k)) ph.setAttribute(k, f.getAttribute(k));
+      ph.setAttribute('style', `${f.getAttribute('style') || ''};display:${/inline/.test(cs.display) ? 'inline-flex' : 'flex'};align-items:center;justify-content:center;background:#f1f1f4;color:#555;font:12px system-ui;border:1px dashed #ccc;box-sizing:border-box;overflow:hidden;width:${o.offsetWidth}px;height:${o.offsetHeight}px;max-width:100%${cs.visibility === 'hidden' ? ';visibility:hidden' : ''}`);
+      for (const k of ['class', 'id', M.anchor]) if (f.hasAttribute(k)) ph.setAttribute(k, f.getAttribute(k));
       ph.textContent = 'Embedded content' + (where ? ' · ' + where : '');
       f.replaceWith(ph);
     });
@@ -768,6 +782,11 @@
       st.textContent = cssForStyle(safeCss(adoptedCss.join('\n')), false);
       body.appendChild(st);
     }
+    // Only now, before shadow content goes into templates, do the viewer's markers get the names it reads.
+    for (const [k, name] of [['popover', 'data-pp-popover'], ['anchor', 'data-pp-anchor']]) {
+      $$(`[${M[k]}]`).forEach((el) => { el.setAttribute(name, el.getAttribute(M[k])); el.removeAttribute(M[k]); });
+    }
+
     // Made only now, long after the page last ran, so nothing on the page can have copied it.
     const rootMark = [...crypto.getRandomValues(new Uint8Array(12))].map((x) => x.toString(16).padStart(2, '0')).join('');
     // Shadow roots: adopted sheets cascade last inside their root; then each stand-in becomes a

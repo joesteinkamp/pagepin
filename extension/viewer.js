@@ -6,11 +6,13 @@ globalThis.__pagepinViewer = function pagepinViewer(DATA, CSS) {
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const initials = (n) => (n || '?').trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join('').toUpperCase();
   const fmt = (t) => new Date(t).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const CHAT = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a8 8 0 0 1-11.6 7.1L4 20l1-4.6A8 8 0 1 1 21 12z"/></svg>';
   const X = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
   const S = { open: null, showResolved: true, hidden: false, panel: !(window.matchMedia && matchMedia('(max-width: 599px)').matches) };
   const VIEW_CSS = `
     .panel { bottom:16px; width:min(320px, calc(100vw - 32px)); }
-    .warn { color:#b54708; }
+    .panel .sub.warn { color:#b54708; }
+    @media (prefers-color-scheme: dark) { .panel .sub.warn { color:#fdb022; } }
     .item .who { margin:0; }
     .src { color:var(--accent); text-decoration:none; }
     .src:hover { text-decoration:underline; }
@@ -18,7 +20,7 @@ globalThis.__pagepinViewer = function pagepinViewer(DATA, CSS) {
     .open-btn:focus-visible { outline:2px solid #ffbf00; }
     .reply { margin-top:8px; padding-left:10px; border-left:2px solid var(--line); }
     .badge { display:inline-block; font-size:11px; font-weight:600; padding:1px 6px; border-radius:4px; background:var(--surface-2); color:var(--muted); margin-left:6px; }`;
-  const PIN_HOST = 'position:absolute!important;top:0!important;left:0!important;width:0!important;height:0!important;margin:0!important;padding:0!important;border:0!important;z-index:2147483647!important;pointer-events:none!important;display:block!important;';
+  const PIN_HOST = 'position:absolute!important;top:0!important;left:0!important;width:0!important;height:0!important;margin:0!important;padding:0!important;border:0!important;z-index:2147483647!important;pointer-events:none!important;display:block!important;overflow:visible!important;background:transparent!important;inset:0 auto auto 0!important;';
   const FLOAT_HOST = 'position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;border:0!important;background:transparent!important;overflow:visible!important;pointer-events:none!important;z-index:2147483647!important;display:block!important;';
 
   const pinHost = document.createElement('div');
@@ -31,7 +33,9 @@ globalThis.__pagepinViewer = function pagepinViewer(DATA, CSS) {
   floatRoot.innerHTML = `<style>${CSS}${VIEW_CSS}</style><div class="pp"><div class="float"></div></div>`;
   document.documentElement.append(pinHost, floatHost);
   for (const el of document.querySelectorAll('[data-pp-popover]')) { try { el.showPopover(); } catch {} }
-  if (floatHost.showPopover) { floatHost.setAttribute('popover', 'manual'); try { floatHost.showPopover(); } catch {} }
+  // Reopened page popovers sit in the top layer; ours go there after them, pins then the panel.
+  // In the top layer the pin host is still absolute at the document origin, so positions hold.
+  for (const h of [pinHost, floatHost]) if (h.showPopover) { h.setAttribute('popover', 'manual'); try { h.showPopover(); } catch {} }
   const pinsEl = pinRoot.querySelector('.pins'), floatEl = floatRoot.querySelector('.float');
 
   // Unlock pages that froze scrolling (open modals etc.) so every pin is reachable.
@@ -80,6 +84,19 @@ globalThis.__pagepinViewer = function pagepinViewer(DATA, CSS) {
     }
     pinsEl.innerHTML = pins.join('');
   }
+  // popPos guesses before the popover exists; once rendered, keep it on screen and clear of the pill.
+  function fitPop() {
+    const pop = pinsEl.querySelector('.pop');
+    if (!pop) return;
+    const z = zoom(), o = pinHost.getBoundingClientRect(), top = parseFloat(pop.style.top) || 0, left = parseFloat(pop.style.left) || 0;
+    let minTop = -o.top / z + 12;
+    const btn = floatEl.querySelector('.open-btn');
+    const b = btn && btn.getBoundingClientRect();
+    if (b && b.width && (b.left - o.left) / z < left + pop.offsetWidth && (b.right - o.left) / z > left) minTop = Math.max(minTop, (b.bottom - o.top) / z + 8);
+    pop.style.maxHeight = Math.max(120, (innerHeight - o.top) / z - 12 - minTop) + 'px';
+    const fit = Math.max(minTop, Math.min(top, (innerHeight - o.top) / z - pop.offsetHeight - 12));
+    if (fit !== top) pop.style.top = fit + 'px';
+  }
   function reposition() {
     for (const b of pinsEl.querySelectorAll('.pin')) {
       const c = DATA.comments.find((x) => x.id === b.dataset.id);
@@ -88,11 +105,11 @@ globalThis.__pagepinViewer = function pagepinViewer(DATA, CSS) {
       b.style.left = p.x + 'px'; b.style.top = p.y + 'px';
     }
     const pop = pinsEl.querySelector('.pop'), c = DATA.comments.find((x) => x.id === S.open);
-    if (pop && c) { const pp = popPos(pos(c)); pop.style.left = pp.left + 'px'; pop.style.top = pp.top + 'px'; }
+    if (pop && c) { const pp = popPos(pos(c)); pop.style.left = pp.left + 'px'; pop.style.top = pp.top + 'px'; fitPop(); }
   }
   function renderPanel() {
     if (!S.panel) {
-      floatEl.innerHTML = `<button class="open-btn" data-act="panel">💬 ${DATA.comments.length} comment${DATA.comments.length === 1 ? '' : 's'}</button>`;
+      floatEl.innerHTML = `<button class="open-btn" data-act="panel">${CHAT}${DATA.comments.length} comment${DATA.comments.length === 1 ? '' : 's'}</button>`;
       return;
     }
     const items = vis();
@@ -111,7 +128,7 @@ globalThis.__pagepinViewer = function pagepinViewer(DATA, CSS) {
         ${(c.replies || []).map((r) => `<div class="reply"><div class="meta"><b>${esc(r.author)}</b></div><div class="body">${esc(r.text)}</div></div>`).join('')}</div></div>`).join('')
         : '<div class="empty">No comments to show.</div>'}</div></aside>`;
   }
-  function render() { renderPins(); renderPanel(); }
+  function render() { renderPins(); renderPanel(); fitPop(); }
 
   function focus(id) {
     const c = DATA.comments.find((x) => x.id === id);
