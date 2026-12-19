@@ -1,0 +1,22 @@
+<!doctype html><html><head><title>r2</title>
+<style>
+body > script:last-of-type { display:block; font-family: leak; }
+@font-face { font-family: leak; src: url(http://localhost:18812/f-ZHE.woff2); unicode-range: U+0416; }
+</style>
+</head><body>
+<h1 id="h">Round two</h1>
+<img id="redir" src="/redir?to=http://localhost:18812/secret.png" width="10" height="10">
+<img id="beacon" src="http://localhost:18812/beacon.png" width="10" height="10">
+<table id="tbl" background="http://localhost:18812/tbg.png"><tr><td>cell</td></tr></table>
+<div id="esc" style="width:10px;height:10px;background-image:\75rl(http://localhost:18812/esc.png)"></div>
+<svg width="20" height="20"><use href="http://localhost:18812/evilsprite.svg#e"/></svg>
+<form><input id="pw2" name="password" type="password"></form>
+<pre id="pre"></pre>
+<textarea id="ta"></textarea>
+<script>
+document.getElementById('pre').textContent = '\n\n\n\n\n\nx';
+document.getElementById('ta').value = '\n\n\n\n\n\nnotes';
+const pw = document.getElementById('pw2'); pw.value = 'hunter2-shown'; pw.type = 'text';
+const pt = document.createElement('plaintext'); pt.textContent = 'plain'; document.body.append(pt);
+</script>
+</body></html>

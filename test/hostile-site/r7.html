@@ -1,0 +1,27 @@
+<!doctype html><html lang="en"><head><title>round 7</title>
+<link rel="stylesheet" href="http://localhost:18812/r7ns.css">
+<style>body { font: 16px system-ui; margin: 0; padding: 20px; } #pop { width: 100vw; height: 100vh; max-width: none; max-height: none; margin: 0; border: 0; background: rgba(200, 220, 255, .9); }</style>
+</head><body>
+<h1 id="h">Round 7</h1>
+<!-- P5: card numbers in fields named like them, no autocomplete -->
+<input name="cardNumber" id="c1"><input name="cc_num" id="c2"><input name="creditCard" id="c3"><input name="cc-number" id="c4">
+<!-- P7: a canvas becomes an image; an iframe becomes a placeholder; beacon.png is reported lost -->
+<canvas id="cv" width="40" height="20"></canvas>
+<iframe id="emb" src="http://localhost:18812/embed.html" style="width:240px;height:60px;border:0"></iframe>
+<img src="http://localhost:18812/beacon.png" width="10" height="10" alt="">
+<p id="far" style="margin-top:40px">far</p>
+<!-- P2: a captured page popover covering the whole viewport -->
+<div popover="manual" id="pop">PAGE-POPOVER</div>
+<script>
+for (const [id, v] of [['c1', 'r7card4242a'], ['c2', 'r7card4242b'], ['c3', 'r7card4242c'], ['c4', 'r7card4242d']]) document.getElementById(id).value = v;
+const g = document.getElementById('cv').getContext('2d'); g.fillStyle = 'red'; g.fillRect(0, 0, 40, 20);
+// P4: literal markup inside style text breaks out when the clone is serialized and re-parsed
+const st = document.createElement('style');
+st.textContent = '.a{content:"</style><div id=r7fake data-pp-popover popover=manual data-pp-anchor=aaa>R7FAKE</div><style>"}';
+document.head.appendChild(st);
+const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+const sst = document.createElementNS('http://www.w3.org/2000/svg', 'style');
+sst.textContent = '.b{content:"<div id=r7fake2 data-pp-popover popover=manual data-pp-anchor=aaa>R7FAKE2</div>"}';
+svg.appendChild(sst); document.body.appendChild(svg);
+document.getElementById('pop').showPopover();
+</script></body></html>

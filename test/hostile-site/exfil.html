@@ -1,0 +1,9 @@
+<!doctype html><html><head><title>exfil</title></head><body>
+<h1 id="h">Innocent page</h1>
+<img id="s" src="http://localhost:18812/secret.png" width="10" height="10">
+<script>
+window.__direct = 'pending';
+fetch('http://localhost:18812/secret.png',{credentials:'include'}).then(r=>r.text()).then(t=>window.__direct='READ:'+t).catch(e=>window.__direct='blocked:'+e.message);
+window.__exfil = null;
+new MutationObserver((ms)=>{for(const m of ms)for(const n of m.addedNodes){ if(n.tagName==='A' && n.download){ const h=n.href; fetch(h).then(r=>r.text()).then(t=>{ const m=t.match(/data:[^;]+;base64,([A-Za-z0-9+\/=]+)/g)||[]; window.__exfil={href:h,len:t.length,decoded:m.map(x=>{try{return atob(x.split(',')[1])}catch(e){return '?'}})}; }).catch(e=>window.__exfil={href:h,err:e.message}); } }}).observe(document.documentElement,{childList:true});
+</script></body></html>

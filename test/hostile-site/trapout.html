@@ -1,0 +1,9 @@
+<!doctype html><html><head><title>trapout</title></head><body>
+<h1 id="h">focusout trap</h1><div id="menu"><button id="mi">Menu item</button></div>
+<script>
+window.__trapFired = 0;
+// Radix FocusScope-style: if focus leaves #menu, pull it back
+document.getElementById('menu').addEventListener('focusout', e => {
+  if (window.__trap && !document.getElementById('menu').contains(e.relatedTarget)) { window.__trapFired++; document.getElementById('mi').focus(); }
+});
+</script></body></html>

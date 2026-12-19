@@ -1,0 +1,21 @@
+<!doctype html>
+<html><head><title>PagePin fixture</title>
+<link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="http://127.0.0.1:18792/b/cross.css">
+<style>.inline-rule { color: rgb(0, 128, 0); }</style>
+<style id="cssinjs"></style>
+<script>document.getElementById('cssinjs').sheet.insertRule('.jsrule { border: 7px solid rgb(255, 0, 0); }');</script>
+</head><body>
+<header id="top"><h1 class="title">Fixture headline</h1></header>
+<main>
+  <p class="inline-rule">Paragraph one with <a href="other.html">relative link</a>.</p>
+  <div class="hero"></div>
+  <img id="pic" src="pic.svg" width="120" height="80" alt="pic">
+  <div class="jsrule cross">CSS-in-JS + cross-origin box</div>
+  <input id="name" value="">
+  <canvas id="cv" width="60" height="30"></canvas>
+  <button onclick="alert(1)">Danger</button>
+  <section style="height:1200px"><p id="deep">Deep content far down</p></section>
+</main>
+<script>const c=document.getElementById('cv').getContext('2d');c.fillStyle='#00f';c.fillRect(0,0,60,30);</script>
+</body></html>

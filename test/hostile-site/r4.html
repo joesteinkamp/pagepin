@@ -1,0 +1,69 @@
+<!doctype html><html><head><title>round 4</title>
+<style>
+body { font: 16px system-ui; margin: 0; padding: 20px; }
+.bg-\[url\(\'\/img\/hero\.svg\'\)\] { outline: 3px solid rgb(9, 8, 7); }
+.tw-sib { color: rgb(1, 2, 3); }
+.scrollbox { height: 120px; overflow: auto; border: 1px solid #999; width: 300px; }
+.scrollbox div { height: 600px; background: linear-gradient(#eee, #999); }
+.tall { height: 2400px; }
+</style></head><body>
+<h1 id="h" class="bg-[url('/img/hero.svg')] tw-sib">Round 4</h1>
+<iframe id="hid" src="http://localhost:18812/track.html?tok=SECRET-TOK-9" style="display:none"></iframe>
+<iframe id="zero" src="http://localhost:18812/pixel.html?tok=SECRET-TOK-8" width="0" height="0" style="border:0"></iframe>
+<iframe id="w100" src="http://localhost:18812/embed.html?tok=SECRET-TOK-7" width="100px" height="60"></iframe>
+<iframe id="vis" src="http://localhost:18812/video.html" style="width:240px;height:90px;border:0"></iframe>
+
+<div data-pp-host="0" id="spoof"></div><pp-shadow-root data-mode="open" data-host="0"><i>spoofed box</i></pp-shadow-root>
+<pp-drop id="drop"><span slot="label" id="dlabel">Menu</span><div class="panel-c" id="dpanel">HIDDEN-PANEL-TEXT</div></pp-drop>
+<pp-closed id="closed"><span id="clight">light</span></pp-closed>
+<div id="dsd"><template shadowrootmode="open"><b id="dsdb">from DSD</b><img src="x" onerror="window.__s6=1"><img src="http://localhost:18812/dsd-remote.png"></template></div>
+<pp-evil id="evil"></pp-evil>
+<pp-pw id="pw"></pp-pw>
+<my-input name="cvv" autocomplete="cc-csc" id="cvv"></my-input>
+<div id="inerthost"></div>
+<svg width="1" height="1"><template shadowrootmode="open"><g></g></template></svg>
+<div id="quoted" style='background-image:url("http://localhost:18812/leakq?a=)")'>q</div>
+<img id="srcsetu" src="data:," srcset="data:,x ) , http://localhost:18812/leaks.png 2x" alt="">
+
+<div popover="manual" id="pop">POPOVER-TEXT</div>
+<div class="scrollbox" id="sb"><div>scroll me</div></div>
+<img id="gone" src="http://localhost:18812/nf.gif" width="20" height="20" alt="">
+<img id="hot" src="http://localhost:18812/beacon.png" width="20" height="20" alt="">
+<div class="tall"></div>
+<p id="far">Far down the page</p>
+<script>
+customElements.define('pp-drop', class extends HTMLElement {
+  constructor() { super(); const r = this.attachShadow({ mode: 'open' });
+    const s = new CSSStyleSheet(); s.replaceSync(':host{display:inline-block;padding:4px;border:2px solid rgb(4,5,6)} .lbl{font-weight:700}');
+    r.adoptedStyleSheets = [s];
+    r.innerHTML = '<span class="lbl"><slot name="label"></slot></span><span class="inner" id="dinner">shadow-inner</span><pp-nest></pp-nest>'; }
+});
+customElements.define('pp-closed', class extends HTMLElement {
+  constructor() { super(); const r = this.attachShadow({ mode: 'closed' });
+    r.innerHTML = '<style>em{color:rgb(7,7,7)}</style><em id="cem">closed-shadow-text</em><slot></slot>'; }
+});
+customElements.define('pp-nest', class extends HTMLElement {
+  constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<i id="nesti">nested-shadow-text</i>'; }
+});
+customElements.define('pp-evil', class extends HTMLElement {
+  constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML =
+    '<style>@import url(http://localhost:18812/sh.css); .x{background:url(http://localhost:18812/shbg.png)}</style>' +
+    '<script>window.__s1=1<\/script><img src="x" onerror="window.__s2=1"><img src="http://localhost:18812/shadow-remote.png">' +
+    '<a id="ja" href="javascript:window.__s3=1">x</a><iframe src="http://localhost:18812/shframe.html?tok=SECRET-TOK-6"></iframe>' +
+    '<input type="password" value="shadowpass99"><input name="apikey" value="shadowkey77"><template><script>window.__s4=1<\/script></template>' +
+    '<div style="background:url(http://localhost:18812/inl.png)">inl</div><svg><a href="javascript:window.__s5=1"><text y="10">s</text></a></svg>'; }
+});
+customElements.define('pp-pw', class extends HTMLElement {
+  constructor() { super(); const r = this.attachShadow({ mode: 'open' });
+    r.innerHTML = '<input id="pwin" type="password">';
+    const i = r.querySelector('input'); i.value = 'toggledpass55'; i.type = 'text'; // "show password"
+    const s = new CSSStyleSheet(); s.replaceSync(':host{background-image:url("http://localhost:18812/leak1?a=)")} ::slotted(*){background:url("http://localhost:18812/leak2?a=\'")}');
+    r.adoptedStyleSheets = [s]; }
+});
+customElements.define('my-input', class extends HTMLElement {
+  constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<input id="input" type="text">'; this.shadowRoot.querySelector('input').value = '847'; }
+});
+// Set via innerHTML, so it stays an inert <template> on the live page.
+document.getElementById('inerthost').innerHTML = '<template shadowrootmode="open"><meta name="csrf-token" content="inert-csrf-xyz"><input type="password" value="inertpass33"><style>.a{content:"/*"} :host{background-image:url(http://localhost:18812/leakc)} .b{content:"*/"}</style></template>';
+document.getElementById('pop').showPopover();
+</script></body></html>

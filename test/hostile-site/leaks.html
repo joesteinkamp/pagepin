@@ -1,0 +1,36 @@
+<!doctype html><html><head><title>leaks</title>
+<link rel="icon" href="small.png">
+<link rel="icon" sizes="192x192" href="http://localhost:18812/icon2.png">
+<link rel="apple-touch-icon" href="http://localhost:18812/apple.png">
+<link rel="stylesheet" href="same.css">
+<link rel="stylesheet" href="http://localhost:18812/xo.css">
+<style>#fixedhdr{position:fixed;top:0;left:0;right:0;height:40px;background:#eee} body{margin-top:60px}</style>
+</head><body>
+<header id="fixedhdr">Fixed header</header>
+<p id="lay" class="lay">layer test</p>
+<p class="lay3">text-path layer import</p>
+<p class="ord">adopted order</p>
+<style>.ord{color:rgb(0,0,255)}</style>
+<div class="isx" style="width:20px;height:20px"></div>
+<div id="up" style="width:20px;height:20px;background:URL(http://localhost:18812/upper.png)"></div>
+<div id="clip" style="clip-path:url(#c);width:30px;height:30px;background:red"></div>
+<svg width="0" height="0"><defs><clipPath id="c"><circle cx="15" cy="15" r="10"/></clipPath><linearGradient id="grad"><stop offset="0" stop-color="red"/></linearGradient></defs></svg>
+<svg width="40" height="40"><rect class="gradfill" width="40" height="40"/></svg>
+<input type="image" id="ib" src="http://localhost:18812/btn.png" alt="btn">
+<svg width="20" height="20"><use href="http://localhost:18812/sprite.svg#i"/></svg>
+<svg width="20" height="20"><use id="relu" href="sprite.svg#i"/></svg>
+<svg width="20" height="20"><filter id="fi"><feImage href="http://localhost:18812/fe.png"/></filter><rect width="20" height="20" filter="url(#fi)"/></svg>
+<img id="blobimg" width="10" height="10">
+<img id="hot" src="http://localhost:18812/hotlink.png" width="10" height="10">
+<img id="dens" srcset="big.png 2x">
+<form><input type="password" id="pw"><input type="hidden" name="authenticity_token" value="CSRF-SECRET-123"><input id="cc" autocomplete="cc-number"></form>
+<meta name="csrf-token" content="META-CSRF-456">
+<div style="height:2000px"></div>
+<script>
+const s=new CSSStyleSheet(); s.replaceSync('.ord{color:rgb(255,0,0)}'); document.adoptedStyleSheets=[s];
+const b=new Blob(['<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="lime"/></svg>'],{type:'image/svg+xml'});
+document.getElementById('blobimg').src=URL.createObjectURL(b);
+const pw=document.getElementById('pw'); pw.value='hunter2'; pw.setAttribute('value','hunter2');
+document.getElementById('cc').value='4111111111111111';
+</script>
+</body></html>

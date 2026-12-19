@@ -1,0 +1,19 @@
+<!doctype html><html><head><title>r3</title>
+<style>.priv { width:10px; height:10px; background:url(/private.png); }</style>
+<style type="text/x-template">x</style><style>body > script:last-of-type{display:block;font-family:leak}</style><img id="tb" src="http://localhost:18812/beacon.png">
+</head><body>
+<h1 id="h">Round three</h1>
+<div class="priv" id="priv"></div>
+<svg width="20" height="20"><use href="http://localhost:18812/imgsprite.svg#s"/></svg>
+<form><input id="field7" type="password"><input name="businessName" id="biz"></form>
+<script>
+// node before <head>
+const span = document.createElement('span'); span.textContent = 'x'; document.documentElement.insertBefore(span, document.head);
+// sheet-less <style> breakout
+document.querySelector('style[type="text/x-template"]').textContent = '</style><style>@font-face{font-family:leak;src:url(http://localhost:18812/f-ZHE.woff2)}</style><img src="http://localhost:18812/beacon.png">';
+// <style> after <body> containing "</body>"
+const st = document.createElement('style'); st.textContent = '.x::after{content:"</body>"}'; document.documentElement.append(st);
+// show-password toggle on a field with no telling name
+const f = document.getElementById('field7'); f.value = 'hunter3-shown'; setTimeout(() => { f.type = 'text'; }, 50);
+document.getElementById('biz').value = 'Acme Corp';
+</script></body></html>

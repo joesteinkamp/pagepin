@@ -1,0 +1,20 @@
+<!doctype html><html><head><title>xss</title>
+<link rel="stylesheet" href="http://localhost:18812/evil.css">
+<style>.x2::after{content:"\3c/style><img src=x onerror=window.__p1b=1>"}</style>
+</head><body>
+<h1 id="h">XSS fixture</h1>
+<p class="a">a</p>
+<a id="l1" href="java&#9;script:window.__p2=1">tab-js link</a>
+<a id="l2" href="&#1;javascript:window.__p2b=1">c0-js link</a>
+<form id="f1" action="java&#10;script:window.__pf=1"><button id="b1" formaction="javascript:window.__pfa=1">go</button></form>
+<svg width="50" height="20"><a id="sl" xlink:href="javascript:window.__psvg=1"><text y="15">svg</text></a></svg>
+<div id="dsd"></div>
+<script>
+document.getElementById('dsd').innerHTML = '<template shadowrootmode="open"><img src="x" onerror="window.__p3=1"></template>';
+const x=document.createElement('xmp'); x.textContent='</xmp><img src=x onerror="window.__p4=1">'; document.body.append(x);
+const ne=document.createElement('noembed'); ne.textContent='</noembed><img src=x onerror="window.__p4b=1">'; document.body.append(ne);
+customElements.define('x-evil', class extends HTMLElement { constructor(){ super(); const self=this; Promise.resolve().then(()=>{ let r=self; while(r.parentNode) r=r.parentNode; if (r === document || !r.querySelector) return; const b=r.querySelector('body'); if(b) b.insertAdjacentHTML('beforeend','<img src="x" onerror="window.__p5=1" id="ce-injected">'); window.__ceSaw=(window.__ceSaw||0)+1; }); } });
+document.body.append(document.createElement('x-evil'));
+try { document.doctype.replaceWith(document.implementation.createDocumentType('html','"><img src=x onerror="window.__p6=1">','')); } catch(e) { window.__dtErr=e.message }
+</script>
+</body></html>

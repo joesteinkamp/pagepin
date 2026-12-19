@@ -1,0 +1,54 @@
+{
+  "manifest_version": 3,
+  "name": "PagePin — comments on any page",
+  "short_name": "PagePin",
+  "version": "0.3.0",
+  "description": "Drop Figma-style comment pins anywhere on a web page, then export a self-contained HTML snapshot with the comments baked in.",
+  "permissions": [
+    "activeTab",
+    "scripting",
+    "storage",
+    "downloads",
+    "offscreen"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "PagePin: comment on this page (Alt+Shift+C)",
+    "default_icon": {
+      "16": "icons/16.png",
+      "32": "icons/32.png",
+      "48": "icons/48.png",
+      "128": "icons/128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/16.png",
+    "32": "icons/32.png",
+    "48": "icons/48.png",
+    "128": "icons/128.png"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+Shift+C"
+      },
+      "description": "Toggle PagePin on this page"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "<all_urls>"
+      ],
+      "js": [
+        "early.js"
+      ],
+      "run_at": "document_start"
+    }
+  ]
+}
