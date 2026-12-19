@@ -193,10 +193,12 @@
       const rel = (l.getAttribute('rel') || '').toLowerCase();
       if (!/icon/.test(rel) || !isData(l.getAttribute('href') || '')) kill(l);
     });
-    doc.querySelectorAll('animate, set, animateMotion, animateTransform').forEach((a) => {
-      if (/href/i.test(a.getAttribute('attributeName') || '') || a.localName === 'animateMotion') kill(a);
+    doc.querySelectorAll('animate, set, animateMotion, animateTransform, animateColor').forEach((a) => {
+      const vals = ['to', 'from', 'values', 'by'].map((k) => a.getAttribute(k) || '');
+      if (/href/i.test(a.getAttribute('attributeName') || '') || a.localName === 'animateMotion'
+        || vals.some((v) => /url|image|\\/i.test(v) || hasRemoteCss(v))) kill(a);
     });
-    for (const id of keepIds) { const n = doc.getElementById ? doc.getElementById(id) : doc.querySelector('#' + CSS.escape(id)); if (n) kill(n); }
+    for (const id of keepIds) doc.querySelectorAll('#' + CSS.escape(id)).forEach(kill);
     // Secrets, judged again on what the recipient's parser builds.
     doc.querySelectorAll('meta[name*="csrf" i], meta[name*="token" i], meta[name*="nonce" i]').forEach(kill);
     for (const f of doc.querySelectorAll('input[value]')) {
@@ -229,7 +231,7 @@
       }
       for (const at of [...el.attributes]) {
         const name = at.name.toLowerCase();
-        if (name.startsWith('on') || name === 'srcdoc' || name === 'formtarget' || name === 'ping') { el.removeAttribute(at.name); removed++; continue; }
+        if (name.startsWith('on') || name === 'srcdoc' || name === 'formtarget' || name === 'ping' || name === 'attributionsrc') { el.removeAttribute(at.name); removed++; continue; }
         if (URL_ATTRS.includes(name)) {
           const proto = protocolOf(at.value);
           const navigates = NAV_ATTRS.has(name) && /^(a|area|form|button|input)$/.test(el.localName);
@@ -296,11 +298,21 @@
         const name = ident().toLowerCase();
         if (name === 'import') return true;
         if (name === 'namespace' && braces === 0 && !stack.length) { // top-level statement: its URL isn't a load
-          while (i < n && t[i] !== ';' && t[i] !== '{') { if (t[i] === '"' || t[i] === "'") string(); else if (t[i] === '\\') escape(); else i++; }
+          while (i < n && t[i] !== ';' && t[i] !== '{') {
+            if (t[i] === '/' && t[i + 1] === '*') { const e = t.indexOf('*/', i + 2); i = e < 0 ? n : e + 2; } else if (t[i] === '"' || t[i] === "'") string(); else if (t[i] === '\\') escape(); else i++;
+          }
           i++;
         }
         continue;
       }
+      // A number with its unit (`0url`) and a hash (`#url`) are single tokens, never functions.
+      const num = /[\d+.-]/.test(c) && /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?/i.exec(t.slice(i, i + 64));
+      if (num && !(c === '-' && (isNameStart(t[i + 1]) || t[i + 1] === '-'))) {
+        i += num[0].length;
+        if (isNameStart(t[i]) || validEsc(i) || (t[i] === '-' && (isNameStart(t[i + 1]) || t[i + 1] === '-' || validEsc(i + 1)))) ident();
+        continue;
+      }
+      if (c === '#') { i++; if (isName(t[i]) || validEsc(i)) ident(); continue; }
       if (isNameStart(c) || validEsc(i) || (c === '-' && (isNameStart(t[i + 1]) || t[i + 1] === '-' || validEsc(i + 1)))) {
         const name = ident().toLowerCase();
         if (t[i] !== '(') continue;
@@ -309,13 +321,18 @@
           while (/[ \t\n]/.test(t[i] || '')) i++;
           if (t[i] !== '"' && t[i] !== "'") { // unquoted url(…): everything up to ) or EOF
             let s = '';
-            while (i < n && t[i] !== ')') s += t[i] === '\\' ? escape() : t[i++];
+            while (i < n && t[i] !== ')') {
+              // A quote, "(" or inner whitespace makes this a bad-url token; don't guess, treat it as remote.
+              if (t[i] === '"' || t[i] === "'" || t[i] === '(') return true;
+              if (/[ \t\n]/.test(t[i])) { while (/[ \t\n]/.test(t[i] || '')) i++; if (i < n && t[i] !== ')') return true; break; }
+              s += t[i] === '\\' ? escape() : t[i++];
+            }
             i++;
             urls.push(s);
             continue;
           }
         }
-        if (SUBST_FNS.has(name) && inLoad()) return true;
+        if ((SUBST_FNS.has(name) || name.startsWith('--')) && inLoad()) return true; // var(), custom @function
         stack.push(name);
         continue;
       }
@@ -391,7 +408,8 @@
 
   // Imported SVG symbols: no styles/scripts, ids prefixed so they can't collide or go global.
   function scopeSymbol(node, prefix) {
-    node.querySelectorAll('style, script, foreignObject, foreignobject').forEach((n) => n.remove());
+    [...node.querySelectorAll('*')].filter((n) => /^(style|script|foreignobject)$/.test(n.localName.toLowerCase())).forEach((n) => n.parentNode && n.parentNode.removeChild(n));
+    for (const el of [node, ...node.querySelectorAll('*')]) for (const at of [...el.attributes]) if (/^data-pp-/i.test(at.name)) el.removeAttribute(at.name);
     const ids = new Map();
     for (const el of [node, ...node.querySelectorAll('[id]')]) {
       const id = el.getAttribute('id');
@@ -436,6 +454,9 @@
     // Top-layer state is lost in a static copy: remember open popovers and modal dialogs.
     const popovers = qsaDeep(':popover-open'), modals = qsaDeep('dialog:modal');
     const anchors = comments.map((c) => [resolveAnchorEl(c.anchor), c.id]);
+    // Read before the first await, so the page can't swap them once it sees the export start.
+    const docAdopted = [...(doc.adoptedStyleSheets || [])], rootAdopted = hosts.map((h) => [...(h.root.adoptedStyleSheets || [])]);
+    const sheetMedia = sheets.map((s) => s.media && s.media.mediaText), pageTitle = doc.title;
 
     // 1. Inert clone: no custom-element upgrades, no resource loads, no page code. The live page is
     //    never written to (a custom element can watch attributes being set and react synchronously),
@@ -459,6 +480,9 @@
       box.setAttribute('data-host', String(i));
       for (const n of h.root.childNodes) { const c = inert.importNode(n, true); box.appendChild(c); if (n.nodeType === 1) pair(n, c); }
       twin.prepend(box);
+      // Nothing typed in a shadow root is exported (the host holds the field's name, so secrets
+      // can't be told apart): editable regions, CSS-editable ones included, and <output> go blank.
+      for (const el of h.root.querySelectorAll('*')) if (el.isContentEditable || el.localName === 'output' || /^read-write/.test(getComputedStyle(el).webkitUserModify || '')) { const c = twinOf.get(el); if (c) c.textContent = ''; }
     });
     inert.replaceChild(clone, inert.documentElement);
     // Marks live on the copy only, under names the page can't know. Page-placed data-pp-* attributes
@@ -476,15 +500,33 @@
     // Elements the HTML parser can't produce (createElementNS(html, 'INPUT') and the like) would turn
     // into real ones in the recipient's browser while skipping every selector below.
     const dropNode = (n) => n.parentNode && n.parentNode.removeChild(n);
-    [...clone.querySelectorAll('*')].filter((el) => el.namespaceURI === 'http://www.w3.org/1999/xhtml' && el.localName !== el.localName.toLowerCase()).forEach(dropNode);
+    // Same for foreign elements outside <svg>/<math> (an SVG-namespace PLAINTEXT or textarea in <body>).
+    const HTMLNS = 'http://www.w3.org/1999/xhtml', SVGNS = 'http://www.w3.org/2000/svg', MATHNS = 'http://www.w3.org/1998/Math/MathML';
+    [...clone.querySelectorAll('*')].filter((el) => {
+      const ns = el.namespaceURI, parentHtml = !el.parentElement || el.parentElement.namespaceURI === HTMLNS;
+      if (ns === HTMLNS) return el.localName !== el.localName.toLowerCase();
+      if (ns === SVGNS) return parentHtml && el.localName !== 'svg';
+      if (ns === MATHNS) return parentHtml && el.localName !== 'math';
+      return true;
+    }).forEach(dropNode);
     // <plaintext> would swallow everything after it on re-parse.
-    [...clone.querySelectorAll('plaintext')].forEach(dropNode);
+    [...clone.querySelectorAll('*')].filter((el) => el.localName.toLowerCase() === 'plaintext').forEach(dropNode);
+    // Shadow content travels through the re-parse inside a <template>, as it will in the export:
+    // a template is a parsing boundary, so <div> in a <p> host's root can't close the <p> around it.
+    const WRAP = 'data-pp-box-' + nonce;
+    for (const box of [...clone.querySelectorAll(BOX)].reverse()) {
+      const t = inert.createElement('template');
+      t.setAttribute(WRAP, '');
+      while (box.firstChild) t.content.appendChild(box.firstChild);
+      box.appendChild(t);
+    }
     // Re-parse now, so every pass below sees exactly the elements the recipient's parser will build
     // (foreign-namespace oddities, </style> breakouts). Our marks are attributes, so they survive.
     protectLeadingNewlines(inert);
     const work = new DOMParser().parseFromString(doctypeFor(doc) + clone.outerHTML, 'text/html');
     clone = work.documentElement;
     inert = work;
+    for (let t; (t = clone.querySelector(`template[${WRAP}]`));) { t.parentNode.insertBefore(t.content, t); dropNode(t); } // outer first, exposing inner ones
     const $$ = (sel) => [...clone.querySelectorAll(sel)];
     // Any <template> still in the tree was inert on the page (a parsed declarative root would
     // already be a shadow root): it rendered nothing, and its content skips every pass below.
@@ -502,7 +544,7 @@
     $$(`${BOX} [contenteditable]:not([contenteditable="false" i]), ${BOX} output`).forEach((n) => { n.textContent = ''; });
     $$('*').forEach((el) => { if (el.localName.includes('-') && el.localName !== BOX) el.removeAttribute('value'); });
 
-    for (const id of hostIds) clone.querySelector('#' + CSS.escape(id))?.remove();
+    for (const id of hostIds) $$('#' + CSS.escape(id)).forEach(dropNode);
     $$('meta[charset], meta[name*="csrf" i], meta[name*="token" i], meta[name*="nonce" i]').forEach((n) => n.remove());
     // <plaintext> would swallow everything after it on re-parse; page CSP metas would fight ours.
     $$('plaintext, meta[http-equiv]').forEach((n) => n.remove());
@@ -651,8 +693,15 @@
         u.removeAttribute('xlink:href'); u.removeAttribute('href');
         if (!txt || !frag) return;
         const sdoc = new DOMParser().parseFromString(txt, 'image/svg+xml');
-        const sym = sdoc.getElementById(decodeURIComponent(frag));
-        if (!sym) return;
+        let symId;
+        try { symId = decodeURIComponent(frag); } catch { return; }
+        const found = sdoc.getElementById(symId);
+        if (!found) return;
+        // Re-parse the symbol the way the export will be parsed (HTML, inside <svg>): XHTML
+        // elements break out and are left behind, so nothing un-normalized enters the clone.
+        const hp = new DOMParser().parseFromString('<svg>' + new XMLSerializer().serializeToString(found) + '</svg>', 'text/html');
+        const sym = hp.body.firstElementChild && hp.body.firstElementChild.firstElementChild;
+        if (!sym || sym.namespaceURI !== 'http://www.w3.org/2000/svg') return;
         if (!spriteDefs) {
           const svg = inert.createElementNS('http://www.w3.org/2000/svg', 'svg');
           svg.setAttribute('style', 'position:absolute;width:0;height:0;overflow:hidden');
@@ -690,8 +739,8 @@
     const textCache = new Map(); // web components share one adopted sheet across instances
     const textOf = (s) => { if (!textCache.has(s)) textCache.set(s, sheetText(s, fetchAsset)); return textCache.get(s); };
     const sheetCss = await Promise.all(sheets.map((s) => (s.disabled ? '' : textOf(s))));
-    const adoptedCss = await Promise.all((doc.adoptedStyleSheets || []).map(textOf));
-    const hostAdopted = await Promise.all(hosts.map((h) => Promise.all((h.root.adoptedStyleSheets || []).map(textOf))));
+    const adoptedCss = await Promise.all(docAdopted.map(textOf));
+    const hostAdopted = await Promise.all(rootAdopted.map((list) => Promise.all(list.map(textOf))));
     // A sheet that would still load something remote is emptied here (the sanitizer would drop
     // it anyway) and counted, so the user hears about it.
     let lostSheets = 0;
@@ -701,11 +750,11 @@
     $$(`[${M.sheet}]`).forEach((n) => {
       const i = +n.getAttribute(M.sheet);
       if (!sheets[i]) { dropNode(n); return; }
-      const svg = n.namespaceURI === 'http://www.w3.org/2000/svg';
-      const st = svg ? inert.createElementNS(n.namespaceURI, 'style') : inert.createElement('style');
-      const media = sheets[i].media && sheets[i].media.mediaText;
+      const foreign = n.namespaceURI !== 'http://www.w3.org/1999/xhtml'; // SVG or MathML: the text is parsed as markup there
+      const st = foreign ? inert.createElementNS(n.namespaceURI, 'style') : inert.createElement('style');
+      const media = sheetMedia[i];
       if (media && media !== 'all') st.setAttribute('media', media);
-      st.textContent = cssForStyle(safeCss(sheetCss[i] || ''), svg);
+      st.textContent = cssForStyle(safeCss(sheetCss[i] || ''), foreign);
       n.replaceWith(st);
     });
     $$('link[rel~="stylesheet" i]').forEach((n) => n.remove()); // disabled / alternate leftovers
@@ -748,7 +797,7 @@
     const data = {
       v: 1,
       url: pageUrl,
-      title: doc.title,
+      title: pageTitle,
       capturedAt: Date.now(),
       viewport: { w: innerWidth, h: innerHeight },
       dropped: fetchAsset.failed.size + lostSheets,

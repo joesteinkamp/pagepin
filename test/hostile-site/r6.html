@@ -1,0 +1,47 @@
+<!doctype html><html><head><title>round 6</title>
+<link rel="stylesheet" href="http://localhost:18812/r6ns.css">
+<style>body { font: 16px system-ui; margin: 0; padding: 20px; }</style>
+</head><body>
+<h1 id="h">Round 6</h1>
+<!-- F1: shadow content whose block children would close a <p>/<li> around a plain stand-in -->
+<p id="php"><my-ped id="ped"></my-ped></p>
+<ul><li id="lih"><my-lied id="lied"></my-lied></li></ul>
+<p id="pself">p host</p>
+<!-- F8: editable through CSS, no contenteditable attribute -->
+<div id="wum"></div>
+<!-- F2: number/hash tokens -->
+<div id="dim" style='--a: 0url(data:, ")/*"); --b: image-set("http://localhost:18812/r6-leak-dim?a=;" 1x); background-image: var(--b); --c: "*/"'>dim</div>
+<div id="hashhost"></div>
+<!-- F3: an HTML <style> inside <math> (placed by script) -->
+<div id="mathhost"></div>
+<!-- F5: SMIL and attributionsrc -->
+<svg width="20" height="20"><rect width="20" height="20"><set attributeName="fill" to="url(http://localhost:18812/r6-leak-smil#p)" begin="0s"/></rect></svg>
+<img id="attr" src="data:," attributionsrc="http://localhost:18812/r6-leak-attr" alt="">
+<!-- F6: sprite carrying XHTML elements -->
+<svg width="20" height="20"><use href="http://localhost:18812/r6sprite.svg#icon"></use></svg>
+<div id="tail">r6-after-plaintext</div>
+<script>
+customElements.define('my-ped', class extends HTMLElement {
+  constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<div id="pvis">r6-shadow-p-visible</div><div contenteditable="true">r6-typed-p</div><div><output>r6-out-p</output></div>'; }
+});
+customElements.define('my-lied', class extends HTMLElement {
+  constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<li id="livis">r6-shadow-li-visible</li><div contenteditable="">r6-typed-li</div>'; }
+});
+document.getElementById('pself').attachShadow({ mode: 'open' }).innerHTML = '<div>r6-pself-visible</div><div contenteditable="plaintext-only">r6-typed-pself</div>';
+document.getElementById('wum').attachShadow({ mode: 'open' }).innerHTML = '<div style="-webkit-user-modify: read-write">r6-typed-wum</div>';
+const hs = document.getElementById('hashhost').attachShadow({ mode: 'open' });
+const sh = new CSSStyleSheet();
+sh.replaceSync(`:host{--a: #url(data:, ")/*"); --b: image-set("http://localhost:18812/r6-leak-hash?a=;" 1x); background-image: var(--b); --c: "*/"}
+@function --u() { result: "http://localhost:18812/r6-leak-fn"; }
+:host { border-image: image-set(--u() 1x); }`);
+hs.adoptedStyleSheets = [sh];
+hs.innerHTML = '<span>hash host</span>';
+const math = document.createElementNS('http://www.w3.org/1998/Math/MathML', 'math');
+const ms = document.createElement('style');
+ms.textContent = '.x { content: "\\3c div id=r6spoof data-pp-popover popover=manual\\3e R6SPOOF\\3c /div\\3e "; }';
+math.appendChild(ms);
+document.getElementById('mathhost').appendChild(math);
+// 10.3 / 10.4: SVG-namespace PLAINTEXT and textarea placed straight in the body
+const SVG = 'http://www.w3.org/2000/svg';
+const ta = document.createElementNS(SVG, 'textarea'); ta.textContent = 'r6-svg-ta'; document.body.appendChild(ta);
+</script></body></html>

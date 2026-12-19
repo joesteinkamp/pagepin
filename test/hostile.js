@@ -43,6 +43,8 @@ function serveB() {
     if (u === '/xo.css') return send('text/css', '@import url("layer2.css") layer(base);\n.isx{background-image:image-set("http://localhost:18812/is.png" 1x)}\n@namespace foo url(http://localhost:18812/ns);');
     // CSS the old regexes misread: \f ends a string, \+newline continues one, EOF closes url(
     if (u === '/r5x.css') return send('text/css', '.a{a:"\f } .x { b: "/*"; }\n#h{background-image:url(/*c*/"http://localhost:18812/r5-leak-ff")}\n.c{c:"*/"}\n#h{border-image:url("http://localhost:18812/r5-leak-\\\nnl")}\n#h{list-style-image:url("http://localhost:18812/r5-leak-eof');
+    if (u === '/r6ns.css') return send('text/css', '@namespace /* " */ {} #h { background-image: url("http://localhost:18812/r6-leak-ns") } /* " */ ;');
+    if (u === '/r6sprite.svg') return send('image/svg+xml', '<svg xmlns="http://www.w3.org/2000/svg"><g id="icon"><rect width="10" height="10"/><DIV xmlns="http://www.w3.org/1999/xhtml" data-pp-popover="" popover="manual">R6SPRITESPOOF</DIV><DIV xmlns="http://www.w3.org/1999/xhtml"><STYLE>#h{background-image:url(http://localhost:18812/r6-leak-sprite)}</STYLE></DIV><svg:STYLE xmlns:svg="http://www.w3.org/2000/svg">#h{outline:9px solid red;background-image:url(http://localhost:18812/r6-leak-sprite2)}</svg:STYLE></g></svg>');
     if (u === '/layer2.css') return send('text/css', '.lay3{padding:13px}');
     if (u === '/sprite.svg') return send('image/svg+xml', fs.readFileSync(path.join(SITE, 'sprite.svg')));
     // Beacons: refuse the extension's fetch (Sec-Fetch-Dest: empty), serve real page loads.
@@ -596,10 +598,22 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
       check('R4-7c modal dialog keeps its centred, fixed place and pins stay clickable', d.h > 0 && d.pos === 'fixed' && d.mid && await v.locator('.pop').count() === 1, JSON.stringify(d));
       await v.close(); await p.close();
     }
+    // Waits for a download that didn't exist before the click (exportAndCollect can pick up the
+    // previous test's file if it finished under a second ago).
+    const exportFresh = async (p) => {
+      const seen = new Set((await sw.evaluate(() => chrome.downloads.search({}))).map((d) => d.id));
+      await p.locator('#pagepin-root [data-act="export"]').click();
+      for (let t0 = Date.now(); Date.now() - t0 < 15000; await p.waitForTimeout(200)) {
+        const d = (await sw.evaluate(() => chrome.downloads.search({}))).find((x) => !seen.has(x.id) && x.state === 'complete');
+        if (d) { const dest = path.join(OUT, 'fresh-' + d.id + '.html'); fs.copyFileSync(d.filename, dest); return dest; }
+        if (/failed/i.test(await p.locator('#pagepin-root .toast').first().textContent({ timeout: 100 }).catch(() => ''))) return null;
+      }
+      return null;
+    };
     // ---- Round 5 (security refuter round 2) ----
     {
       const p = await open(A + '/r5.html', seedComment('#spy'));
-      const file = await exportAndCollect(sw, p, OUT, 12000);
+      const file = await exportFresh(p);
       const tt = await toastText(p);
       check('R5 export succeeds', !!file, JSON.stringify(tt));
       check('R5-2 no page code observes PagePin marking the page', (await p.evaluate(() => window.__spyFired)) === 0);
@@ -625,8 +639,47 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
     }
     {
       const p = await open(A + '/r5marks.html', []);
-      const file = await exportAndCollect(sw, p, OUT, 12000);
+      const file = await exportFresh(p);
       check('R5-6 page-placed data-pp-* markers do not crash the export', !!file, JSON.stringify(await toastText(p)));
+      await p.close();
+    }
+    // ---- Round 6 (security refuter round 3) ----
+    {
+      const p = await open(A + '/r6.html', []);
+      const file = await exportFresh(p);
+      check('R6 export succeeds', !!file, JSON.stringify(await toastText(p)));
+      if (file) {
+        const html = fs.readFileSync(file, 'utf8');
+        const leaks = html.match(/r6-leak[-\w\\]*/g) || [];
+        check('R6-2/4/5/6/7 no remote URL survives (number/hash tokens, @namespace comments, SMIL, attributionsrc, sprites, @function)', leaks.length === 0, [...new Set(leaks)].join(' '));
+        check('R6-1/8 no typed text from shadow content under <p>/<li> hosts or CSS-editable regions', !/r6-typed-|r6-out-p/.test(html), (html.match(/r6-(typed|out)-[a-z]+/g) || []).join(' '));
+        check('R6-6 sprite XHTML elements do not reach the export', !html.includes('R6SPRITESPOOF'));
+        check('R6-10.4 an SVG-namespace textarea is not exported as a field', !html.includes('r6-svg-ta'));
+        check('R6 exactly one script (the viewer)', (html.match(/<script/gi) || []).length === 1);
+        const { v, reqs } = await offline(file);
+        const got = await v.evaluate(() => {
+          const sr = (id) => { const e = document.getElementById(id); return e && e.shadowRoot ? e.shadowRoot.textContent : ''; };
+          const light = document.body.innerHTML;
+          return { p: sr('ped'), li: sr('lied'), pself: sr('pself'), lightLeak: /r6-shadow-(p|li)-visible|r6-pself-visible/.test(light),
+            spoof: !!document.getElementById('r6spoof') };
+        });
+        check('R6-1 shadow content under <p>/<li> hosts stays in its shadow root', got.p.includes('r6-shadow-p-visible') && got.li.includes('r6-shadow-li-visible') && got.pself.includes('r6-pself-visible') && !got.lightLeak, JSON.stringify(got));
+        check('R6-3 a <style> inside <math> cannot break out into markup', !got.spoof);
+        check('R6 zero requests offline', reqs.length === 0, reqs.join(', '));
+        await v.close();
+      }
+      await p.close();
+    }
+    {
+      const p = await open(A + '/r6plain.html', []);
+      const file = await exportFresh(p);
+      check('R6-10.3 an SVG-namespace PLAINTEXT does not swallow the page', !!file && fs.readFileSync(file, 'utf8').includes('r6-after-plaintext'));
+      await p.close();
+    }
+    for (const [page, what] of [['r6dup.html', 'eight #pagepin-root elements'], ['r6uri.html', 'a malformed sprite fragment']]) {
+      const p = await open(A + '/' + page, []);
+      const file = await exportFresh(p);
+      check(`R6-10 ${what} do not crash the export`, !!file, JSON.stringify(await toastText(p)));
       await p.close();
     }
   } finally {
