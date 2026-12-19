@@ -39,7 +39,8 @@ Custom properties live on `.pp`, the root element inside each shadow root.
 | `--surface-2` | `#f6f6f9` | `#26262d` | Popover header, hovered or active list item |
 | `--resolved` | `#9a9aa6` | `#6f6f7a` | Resolved pins and list numbers |
 
-Fixed colours. These aren't tokens yet; promote them before adding a second use:
+Fixed colours. These are hard-coded where they're used, and several (`#18181c`, `#ffbf00`) already
+repeat across components; they're the first candidates to become tokens:
 
 | Value | Use |
 |---|---|
@@ -108,10 +109,14 @@ One stack everywhere: `ui-sans-serif, system-ui, -apple-system, "Segoe UI", Robo
 
 ## Accessibility
 
-- Text meets WCAG 2.2 AA (4.5:1) in both schemes. `test/hostile.js` checks the placeholder and
-  warning colours.
+- Target is WCAG 2.2 AA (4.5:1 for text) in both schemes. `test/hostile.js` checks the iframe
+  placeholder and the lost-asset warning; nothing else is checked automatically.
+- **Known gap:** white numbers on `--resolved` (`#9a9aa6`, light scheme) are about 2.8:1. That covers
+  resolved pins (12px/600) and resolved list numbers (11px), and fails AA.
 - Every control has a visible `:focus-visible` ring: amber on dark chrome and pins, accent inside
   light surfaces.
 - Icon-only buttons carry `aria-label`; popovers are `role="dialog"` with a label; the panel is an
   `aside` labelled "Comments".
-- Keyboard: `j`/`k` move between comments, `Esc` closes, `Enter` on a list item focuses its pin.
+- Keyboard, both surfaces: `Esc` closes, and `Enter` on a list item focuses its pin.
+- Keyboard, live UI only: `c` toggles comment mode, and Cmd/Ctrl+Enter posts.
+- Keyboard, viewer only: `j`/`k` move between comments.
