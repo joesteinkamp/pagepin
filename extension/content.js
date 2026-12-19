@@ -11,7 +11,7 @@
 :host { all: initial; }
 * { box-sizing: border-box; }
 .pp { --accent:#5b4bff; --accent-ink:#fff; --ink:#1b1b1f; --muted:#6b6b76; --line:#e4e4ea;
-  --surface:#fff; --surface-2:#f6f6f9; --resolved:#9a9aa6; --shadow:0 8px 28px rgba(15,15,30,.18),0 1px 3px rgba(15,15,30,.12);
+  --surface:#fff; --surface-2:#f6f6f9; --resolved:#71717c; --shadow:0 8px 28px rgba(15,15,30,.18),0 1px 3px rgba(15,15,30,.12);
   font: 13px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); }
 @media (prefers-color-scheme: dark) {
   .pp { --ink:#ececf1; --muted:#a2a2ad; --line:#34343d; --surface:#1d1d22; --surface-2:#26262d; --resolved:#6f6f7a; }
@@ -57,7 +57,7 @@
 .ib.on { color:var(--accent); }
 .ib svg { width:16px; height:16px; }
 .compose { padding:10px; display:flex; flex-direction:column; gap:8px; }
-.compose textarea { all:unset; display:block; width:100%; min-height:60px; max-height:200px; padding:8px 10px; border:1px solid var(--line);
+.compose textarea { all:unset; box-sizing:border-box; display:block; width:100%; min-height:60px; max-height:200px; padding:8px 10px; border:1px solid var(--line);
   border-radius:8px; background:var(--surface); color:var(--ink); font:13px/1.45 ui-sans-serif, system-ui, sans-serif; white-space:pre-wrap; overflow:auto; }
 .compose textarea:focus { border-color:var(--accent); box-shadow:0 0 0 3px rgba(91,75,255,.2); }
 .row { display:flex; justify-content:space-between; align-items:center; gap:8px; }

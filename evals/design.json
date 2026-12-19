@@ -1,0 +1,19 @@
+{
+  "serve": {
+    "build": "mkdir -p evals/site && OUT_DIR=\"$PWD/evals/site\" node test/e2e.js && cp \"$(ls -t evals/site/export-*.html | head -1)\" evals/site/fixture.html",
+    "command": "python3 -m http.server {port} --bind 127.0.0.1 --directory evals/site",
+    "ready": "/fixture.html",
+    "timeoutSec": 30
+  },
+  "routes": [
+    { "name": "export-fixture", "path": "/fixture.html", "touched": true, "states": ["default", "pin-open", "panel-toggle"] }
+  ],
+  "states": {
+    "pin-open": [{ "click": ".pin" }, { "wait": 300 }],
+    "panel-toggle": [{ "click": "[data-act='panel']" }, { "wait": 300 }]
+  },
+  "breakpoints": [390, 768, 1280],
+  "regressionThresholdPct": 0.5,
+  "settleMs": 500,
+  "fullPage": false
+}

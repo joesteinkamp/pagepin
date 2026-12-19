@@ -37,7 +37,7 @@ Custom properties live on `.pp`, the root element inside each shadow root.
 | `--line` | `#e4e4ea` | `#34343d` | Borders, dividers, icon-button hover |
 | `--surface` | `#fff` | `#1d1d22` | Popover and panel background |
 | `--surface-2` | `#f6f6f9` | `#26262d` | Popover header, hovered or active list item |
-| `--resolved` | `#9a9aa6` | `#6f6f7a` | Resolved pins and list numbers |
+| `--resolved` | `#71717c` | `#6f6f7a` | Resolved pins and list numbers |
 
 Fixed colours. These are hard-coded where they're used, and several (`#18181c`, `#ffbf00`) already
 repeat across components; they're the first candidates to become tokens:
@@ -111,8 +111,9 @@ One stack everywhere: `ui-sans-serif, system-ui, -apple-system, "Segoe UI", Robo
 
 - Target is WCAG 2.2 AA (4.5:1 for text) in both schemes. `test/hostile.js` checks the iframe
   placeholder and the lost-asset warning; nothing else is checked automatically.
-- **Known gap:** white numbers on `--resolved` (`#9a9aa6`, light scheme) are about 2.8:1. That covers
-  resolved pins (12px/600) and resolved list numbers (11px), and fails AA.
+- White numbers on `--resolved` are 4.8:1 in light (`#71717c`) and 5.1:1 in dark (`#6f6f7a`);
+  this covers resolved pins and resolved list numbers. Light was `#9a9aa6` (2.8:1, below AA) until
+  2026-12-19.
 - Every control has a visible `:focus-visible` ring: amber on dark chrome and pins, accent inside
   light surfaces.
 - Icon-only buttons carry `aria-label`; popovers are `role="dialog"` with a label; the panel is an
