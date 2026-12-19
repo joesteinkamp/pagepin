@@ -505,15 +505,20 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
       await p.keyboard.press('c');
       const file = await exportAndCollect(sw, p, OUT);
       const tt = await toastText(p);
-      // 2 = beacon.png (loads for the page, refused to the extension) + the shadow @import of a
-      // 404 sheet, which can't be told apart from an unreadable cross-origin one. The two images
+      // 5 = beacon.png (loads for the page, refused to the extension) + the shadow @import of a
+      // 404 sheet + three CSS url()s that 404 (leak1, leak2, leakq), which CSS can't tell from a
+      // real loss. The two images
       // with src="x" were broken on the live page too, so they are not counted.
-      check('R4-6 toast says what could not be saved', /· 2 assets couldn't be saved/.test(tt), JSON.stringify(tt));
+      check('R4-6 toast says what could not be saved', /· 5 assets couldn't be saved/.test(tt), JSON.stringify(tt));
       const html = fs.readFileSync(file, 'utf8');
       check('R4-2 no iframe URL tokens in the export', !/SECRET-TOK-[6-9]/.test(html));
       check('R4-2 no "pxpx" sizes', !/pxpx/.test(html));
       check('R4-3 shadow password and secret-named values not exported', !/shadowpass99|shadowkey77/.test(html));
-      check('R4-3 closed and nested shadow content captured', html.includes('closed-shadow-text') && html.includes('nested-shadow-text'));
+      check('R4-3 nested open shadow content captured', html.includes('nested-shadow-text'));
+      check('R4-3 closed shadow roots are not read (they may be another extension\'s UI)', !html.includes('closed-shadow-text'));
+      check('R4-3 no typed text from shadow-root fields (show-password toggle, host-named secrets)', !/toggledpass55|value="847"/.test(html));
+      check('R4-3 inert page templates are dropped with their secrets', !/inert-csrf-xyz|inertpass33/.test(html));
+      check('R4-3 a page-placed pp-shadow-root or data-pp-host is not trusted', !html.includes('spoofed box') || !/<template shadowrootmode[^>]*><i>spoofed box/.test(html));
       const refs = remoteRefs(html.replace(/\sclass="[^"]*"/g, '')); // a Tailwind class name is not a load
       check('R4-3 no remote URLs in the markup (shadow trees included)', refs.length === 0, refs.join(' | '));
       const noScript = html.replace(/<script>[\s\S]*<\/script>(?=[^<]*<\/body>)/i, '');
@@ -537,7 +542,7 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
       check('R4-3 no attacker script ran from shadow content', got.flags.length === 0, got.flags.join(','));
       check('R4-3 zero requests offline', reqs.length === 0, reqs.join(', '));
       check('R4-7c an open popover is still shown in the export', got.pop > 0 && live.pop > 0, `${got.pop} vs ${live.pop}`);
-      check('R4-6 viewer panel notes what could not be saved', /2 assets couldn't be saved/.test(await v.locator('.panel').first().textContent().catch(() => '')));
+      check('R4-6 viewer panel notes what could not be saved', /5 assets couldn't be saved/.test(await v.locator('.panel').first().textContent().catch(() => '')));
       // 7d: j/k work while keyboard focus is on a pin (tabbed to, not clicked: a click re-renders)
       await v.locator('.pin').first().focus();
       await v.keyboard.press('j');

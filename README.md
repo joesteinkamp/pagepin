@@ -70,9 +70,12 @@ top of open modal dialogs.
 
 ### Known limits
 
-- Shadow DOM (open and closed, nested) is exported as declarative shadow DOM with its styles,
-  but the components' code doesn't run in the export: elements stay undefined custom elements,
-  so a site that hides `:not(:defined)` elements will hide them there too
+- Open shadow DOM (nested too) is exported as declarative shadow DOM with its styles, but the
+  components' code doesn't run in the export: elements stay undefined custom elements, so a site
+  that hides `:not(:defined)` elements will hide them there too
+- Closed shadow roots aren't read: other extensions (password managers among them) use them to
+  keep their UI private. Text typed into fields inside shadow roots isn't exported either, since
+  a component's field names live on its host and a show-password toggle there can't be seen
 - `<iframe>`/`<object>`/`<embed>` become placeholders of their on-screen size naming only the
   host (hidden and 0×0 ones are dropped); `<audio>` is dropped
 - Open modal dialogs and `popover="manual"` popovers are captured open. An auto popover (most

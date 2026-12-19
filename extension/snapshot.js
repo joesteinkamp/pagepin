@@ -88,12 +88,14 @@
   }
 
   // ---------------- CSS ----------------
-  const CSS_URL_RE = /url\(\s*(['"]?)([^'")]+)\1\s*\)/gi;
+  // url("…") / url('…') may contain ) and the other quote; url(…) unquoted may not.
+  const CSS_URL_RE = /url\(\s*(?:"((?:[^"\\\n]|\\.)*)"|'((?:[^'\\\n]|\\.)*)'|([^'"()\s]*))\s*\)/gi;
+  const urlOf = (dq, sq, bare) => (dq ?? sq ?? bare ?? '');
   const IMAGE_SET_STR_RE = /((?:-webkit-)?image-set\()([^;{}]*?)\)/gi;
 
   async function inlineCssUrls(css, base, fetchAsset) {
     const urls = new Set();
-    css.replace(CSS_URL_RE, (all, q, u) => { u = u.trim(); if (!isData(u) && !isFragment(u)) urls.add(u); return all; });
+    css.replace(CSS_URL_RE, (all, dq, sq, bare) => { const u = urlOf(dq, sq, bare).trim(); if (u && !isData(u) && !isFragment(u)) urls.add(u); return all; });
     // image-set("a.png" 1x) — bare strings, not wrapped in url()
     css.replace(IMAGE_SET_STR_RE, (all, fn, inner) => { inner.replace(/(['"])([^'"]+)\1/g, (a, q, u) => { if (!isData(u) && !isFragment(u)) urls.add(u.trim()); return a; }); return all; });
     const map = new Map();
@@ -104,7 +106,7 @@
     }));
     const swap = (u) => map.get(u.trim());
     return css
-      .replace(CSS_URL_RE, (all, q, u) => (isData(u) || isFragment(u) || !swap(u)) ? all : `url("${swap(u)}")`)
+      .replace(CSS_URL_RE, (all, dq, sq, bare) => { const u = urlOf(dq, sq, bare); return (!u.trim() || isData(u) || isFragment(u) || !swap(u)) ? all : `url("${swap(u)}")`; })
       .replace(IMAGE_SET_STR_RE, (all, fn, inner) => fn + inner.replace(/(['"])([^'"]+)\1/g, (a, q, u) => (swap(u) ? `"${swap(u)}"` : a)) + ')');
   }
 
@@ -232,7 +234,10 @@
     // Declarative shadow roots: DOMParser keeps them as inert templates and querySelectorAll
     // never enters template content, but the recipient's browser attaches and renders them. So
     // their content gets the same treatment, recursively.
-    for (const t of doc.querySelectorAll(DSD)) removed += sanitizeTree(t.content, { keepIds, csp: null });
+    for (const t of doc.querySelectorAll(DSD)) {
+      if (!t.content || t.namespaceURI !== 'http://www.w3.org/1999/xhtml') { t.remove(); removed++; continue; } // foreign-content <template>
+      removed += sanitizeTree(t.content, { keepIds, csp: null });
+    }
     return removed;
   }
 
@@ -252,7 +257,7 @@
       url = url.replace(/,+$/, '');
       out.push(url);
       i = j;
-      if (!trailing) { let depth = 0; while (i < v.length && !(v[i] === ',' && depth === 0)) { if (v[i] === '(') depth++; if (v[i] === ')') depth--; i++; } }
+      if (!trailing) { let depth = 0; while (i < v.length && !(v[i] === ',' && depth === 0)) { if (v[i] === '(') depth++; if (v[i] === ')' && depth > 0) depth--; i++; } }
     }
     return out;
   }
@@ -267,13 +272,37 @@
       return nameChar(ch) ? ch : '_';
     });
   }
+  // Drop comments and @namespace statements (neither loads anything), but only outside strings:
+  // `content:"/*"` … `"*/"` must not swallow the rules in between.
+  function skipString(t, i) {
+    const q = t[i];
+    let j = i + 1;
+    while (j < t.length && t[j] !== q && t[j] !== '\n') j += t[j] === '\\' ? 2 : 1;
+    return j + 1;
+  }
+  function stripCssNonLoads(t) {
+    let out = '', i = 0;
+    while (i < t.length) {
+      const c = t[i];
+      if (c === '"' || c === "'") {
+        const j = skipString(t, i);
+        out += t.slice(i, j); i = j;
+      } else if (c === '/' && t[i + 1] === '*') {
+        const e = t.indexOf('*/', i + 2); i = e < 0 ? t.length : e + 2;
+      } else if (c === '@' && /^@namespace\b/i.test(t.slice(i, i + 11))) {
+        let j = i;
+        while (j < t.length && t[j] !== ';') j = (t[j] === '"' || t[j] === "'") ? skipString(t, j) : j + 1;
+        i = j + 1;
+      } else { out += c; i++; }
+    }
+    return out;
+  }
   function hasRemoteCss(t) {
     if (!t) return false;
-    t = String(t).replace(/\/\*[\s\S]*?\*\//g, '') // comments can't load anything
-      .replace(/@namespace[^;]*;/gi, '');            // a namespace URL is a name, not a load
+    t = stripCssNonLoads(String(t));
     if (/@import/i.test(t)) return true;
     const urls = [];
-    t.replace(/url\(\s*(['"]?)([^'")]*)\1\s*\)/gi, (a, q, u) => { urls.push(u); return a; });
+    t.replace(CSS_URL_RE, (a, dq, sq, bare) => { urls.push(urlOf(dq, sq, bare)); return a; });
     t.replace(/image-set\(([^;{}]*)\)/gi, (a, inner) => { inner.replace(/(['"])([^'"]+)\1/g, (b, q, u) => { urls.push(u); return b; }); return a; });
     return urls.some((u) => u.trim() && !isData(u) && !isFragment(u));
   }
@@ -364,11 +393,14 @@
     const marks = [];
     const mark = (el, k, v) => { el.setAttribute(k, v); marks.push([el, k]); };
 
-    // Shadow roots, open and closed, pre-order (a host comes before hosts inside its root). Only
-    // elements that can carry an author shadow root count, which skips the browser's own roots
-    // inside <input>, <video>, <details> and the like.
+    // Open shadow roots, pre-order (a host comes before hosts inside its root). Closed roots are
+    // left alone: they are how other extensions (password managers among them) keep their UI
+    // private. Only elements that can carry an author root count.
     const SHADOW_HOST = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/;
-    const rootOf = (el) => { try { return (chrome.dom && chrome.dom.openOrClosedShadowRoot) ? chrome.dom.openOrClosedShadowRoot(el) : el.shadowRoot; } catch { return el.shadowRoot; } };
+    const rootOf = (el) => el.shadowRoot;
+    // Marker names the page can't predict, so it can't plant a fake host or shadow box.
+    const nonce = Math.random().toString(36).slice(2, 10);
+    const HOST_MARK = 'data-pp-host-' + nonce, BOX = 'pp-shadow-' + nonce;
     const hosts = [];
     const findHosts = (scope) => {
       for (const el of scope.querySelectorAll('*')) {
@@ -396,7 +428,7 @@
     fields.forEach((f, i) => mark(f, 'data-pp-field', i));
     const frames = qsaDeep('iframe, frame, object, embed');
     frames.forEach((f, i) => mark(f, 'data-pp-frame', i));
-    hosts.forEach((h, i) => mark(h.el, 'data-pp-host', i));
+    hosts.forEach((h, i) => mark(h.el, HOST_MARK, i));
     // Top-layer state is lost in a static copy: remember open popovers and modal dialogs.
     qsaDeep(':popover-open').forEach((el) => mark(el, 'data-pp-popover', ''));
     qsaDeep('dialog:modal').forEach((el) => mark(el, 'data-pp-modal', ''));
@@ -410,10 +442,10 @@
       // below (secrets, images, styles, frames) reaches them. They become
       // <template shadowrootmode> at the end.
       hosts.forEach((h, i) => {
-        const twin = clone.querySelector(`[data-pp-host="${i}"]`);
+        const twin = clone.querySelector(`[${HOST_MARK}="${i}"]`);
         if (!twin) return;
-        twin.removeAttribute('data-pp-host');
-        const box = inert.createElement('pp-shadow-root');
+        twin.removeAttribute(HOST_MARK);
+        const box = inert.createElement(BOX);
         box.setAttribute('data-mode', h.root.mode === 'closed' ? 'closed' : 'open');
         box.setAttribute('data-host', String(i));
         for (const n of h.root.childNodes) box.appendChild(inert.importNode(n, true));
@@ -422,6 +454,9 @@
     } finally { marks.forEach(([el, k]) => el.removeAttribute(k)); }
     inert.replaceChild(clone, inert.documentElement);
     const $$ = (sel) => [...clone.querySelectorAll(sel)];
+    // Any <template> still in the tree was inert on the page (a parsed declarative root would
+    // already be a shadow root): it rendered nothing, and its content skips every pass below.
+    $$('template').forEach((t) => t.remove());
 
     for (const id of hostIds) clone.querySelector('#' + CSS.escape(id))?.remove();
     $$('meta[charset], meta[name*="csrf" i], meta[name*="token" i], meta[name*="nonce" i]').forEach((n) => n.remove());
@@ -447,7 +482,10 @@
         || SECRET_AUTOCOMPLETE.test(o.getAttribute('autocomplete') || '')
         || (wasPassword && wasPassword(o)) // a show-password toggle flipped it to type=text
         || looksSecret(o);
-      if (secret) { f.removeAttribute('value'); if (o.tagName === 'TEXTAREA') f.textContent = ''; return; }
+      // Inside a shadow root the field's name/autocomplete usually live on the host, and the
+      // show-password tracker can't see in, so typed text is never exported from there.
+      const inShadow = o.getRootNode() !== doc;
+      if (secret || (inShadow && !/^(checkbox|radio)$/.test(type) && o.tagName !== 'SELECT')) { f.removeAttribute('value'); if (o.tagName === 'TEXTAREA') f.textContent = ''; return; }
       if (o.tagName === 'TEXTAREA') f.textContent = o.value;
       else if (o.tagName === 'SELECT') [...f.options].forEach((opt, i) => opt.toggleAttribute('selected', !!(o.options[i] && o.options[i].selected)));
       else if (type === 'checkbox' || type === 'radio') f.toggleAttribute('checked', o.checked);
@@ -638,11 +676,11 @@
     }
     // Shadow roots: adopted sheets cascade last inside their root; then each stand-in becomes a
     // declarative shadow root, innermost first so nested roots travel inside their parent's.
-    for (const box of $$('pp-shadow-root')) {
+    for (const box of $$(BOX)) {
       const css = (hostAdopted[+box.getAttribute('data-host')] || []).join('\n');
       if (css.trim()) { const st = inert.createElement('style'); st.textContent = cssForStyle(safeCss(css), false); box.appendChild(st); }
     }
-    for (const box of $$('pp-shadow-root').reverse()) {
+    for (const box of $$(BOX).reverse()) {
       const t = inert.createElement('template');
       t.setAttribute('shadowrootmode', box.getAttribute('data-mode') === 'closed' ? 'closed' : 'open');
       while (box.firstChild) t.content.appendChild(box.firstChild);
