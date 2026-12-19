@@ -464,6 +464,129 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
       check('migration files legacy comments under their own route', all['pagepin:c:mig1'] && all['pagepin:c:mig1'].page === url && !all['pagepin:' + url], JSON.stringify(all['pagepin:c:mig1'] && all['pagepin:c:mig1'].page));
       await p.close();
     }
+    // ---- Round 4 (verify gaps 1-7) ----
+    const downloadsSince = (since) => sw.evaluate((s) => chrome.downloads.search({ startedAfter: s }).then((d) => d.length), since);
+    const toastText = (p) => p.locator('#pagepin-root .toast').first().textContent({ timeout: 4000 }).catch(() => '');
+    {
+      const thread = Array.from({ length: 40 }, (_, i) => ({ text: 'reply ' + i, author: 'R', createdAt: Date.now() }));
+      const url = A + '/r4.html';
+      const p = await open(url, [
+        ...seedComment('#h', { replies: thread }),
+        ...seedComment('#far', { id: 'bbb', n: 2, text: 'far one' }),
+      ]);
+      await p.waitForTimeout(300);
+      const live = await p.evaluate(() => {
+        const h = document.getElementById('h'), cs = getComputedStyle(h);
+        const ow = (id) => { const e = document.getElementById(id); return [e.offsetWidth, e.offsetHeight]; };
+        return { outline: cs.outlineColor, color: cs.color, w100: ow('w100'), vis: ow('vis'), panel: document.getElementById('dpanel').getClientRects().length,
+          pop: document.getElementById('pop').getClientRects().length };
+      });
+      // 7b: a long thread stays inside the viewport and scrolls
+      await p.locator('#pagepin-root .pin[data-id="aaa"]').click();
+      const pop = await p.evaluate(() => { const el = document.getElementById('pagepin-root').shadowRoot.querySelector('.pop'); const r = el.getBoundingClientRect(); return { bottom: r.bottom, scrolls: [...el.querySelectorAll('*'), el].some((n) => n.scrollHeight > n.clientHeight + 4 && /auto|scroll/.test(getComputedStyle(n).overflowY)) }; });
+      check('R4-7b long thread popover fits the viewport and scrolls', pop.bottom <= 800 && pop.scrolls, JSON.stringify(pop));
+      await p.locator('#pagepin-root [data-act="close"]').click();
+      // 7a: clicking a sidebar item scrolls an off-screen pin into view
+      await p.locator('#pagepin-root [data-act="panel"]').click();
+      await p.locator('#pagepin-root .item[data-id="bbb"]').click();
+      await p.waitForTimeout(900);
+      const far = await p.locator('#far').boundingBox();
+      check('R4-7a sidebar item scrolls an off-screen pin into view', far && far.y > 0 && far.y < 800, far && `y=${Math.round(far.y)}`);
+      await p.locator('#pagepin-root [data-act="close"]').click().catch(() => {});
+      await p.locator('#pagepin-root [data-act="panel"]').click();
+      await p.evaluate(() => scrollTo(0, 0));
+      // 7e: comment mode doesn't block wheel scrolling in inner scroll containers
+      if (await p.locator('#pagepin-root .capture').count() === 0) await p.keyboard.press('c');
+      const sb = await p.locator('#sb').boundingBox();
+      await p.mouse.move(sb.x + 50, sb.y + 50);
+      await p.mouse.wheel(0, 200);
+      await p.waitForTimeout(400);
+      check('R4-7e wheel over an inner scroll box scrolls it in comment mode', (await p.evaluate(() => document.getElementById('sb').scrollTop)) > 0);
+      await p.keyboard.press('c');
+      const since = new Date(Date.now() - 1000).toISOString();
+      const file = await exportAndCollect(sw, p, OUT);
+      const tt = await toastText(p);
+      check('R4-6 toast says an asset could not be saved', /1 asset/.test(tt), JSON.stringify(tt));
+      const html = fs.readFileSync(file, 'utf8');
+      check('R4-2 no iframe URL tokens in the export', !/SECRET-TOK-[6-9]/.test(html));
+      check('R4-2 no "pxpx" sizes', !/pxpx/.test(html));
+      check('R4-3 shadow password and secret-named values not exported', !/shadowpass99|shadowkey77/.test(html));
+      check('R4-3 closed and nested shadow content captured', html.includes('closed-shadow-text') && html.includes('nested-shadow-text'));
+      const refs = remoteRefs(html.replace(/\sclass="[^"]*"/g, '')); // a Tailwind class name is not a load
+      check('R4-3 no remote URLs in the markup (shadow trees included)', refs.length === 0, refs.join(' | '));
+      const noScript = html.replace(/<script>[\s\S]*<\/script>(?=[^<]*<\/body>)/i, '');
+      check('R4-3 no on* handlers or javascript: anywhere (shadow trees included)', !/<[^>]+\son[a-z]+\s*=/i.test(noScript) && !/javascript:/i.test(noScript));
+      check('R4-3 exactly one script (the viewer)', (html.match(/<script/gi) || []).length === 1);
+      const { v, reqs, errs } = await offline(file);
+      const got = await v.evaluate(() => {
+        const h = document.getElementById('h'), cs = getComputedStyle(h);
+        const box = (id) => { const e = document.getElementById(id); return e ? [e.offsetWidth, e.offsetHeight] : null; };
+        const drop = document.getElementById('drop');
+        return { outline: cs.outlineColor, color: cs.color, hid: !!document.getElementById('hid'), zero: !!document.getElementById('zero'), w100: box('w100'), vis: box('vis'),
+          panel: document.getElementById('dpanel').getClientRects().length, dropShadow: !!(drop.shadowRoot && drop.shadowRoot.textContent.includes('shadow-inner')),
+          dropBorder: getComputedStyle(drop).borderTopColor, pop: document.getElementById('pop').getClientRects().length,
+          flags: ['__s1', '__s2', '__s3', '__s4', '__s5', '__s6'].filter((k) => window[k]), dropped: document.body.innerHTML.length };
+      });
+      check('R4-1 Tailwind arbitrary-value stylesheet survives', got.outline === live.outline && got.color === live.color, `${got.outline}/${got.color} vs ${live.outline}/${live.color}`);
+      check('R4-2 hidden and 0x0 iframes leave no box', !got.hid && !got.zero, JSON.stringify(got));
+      check('R4-2 iframe placeholders keep their live size', got.w100 && Math.abs(got.w100[0] - live.w100[0]) <= 2 && Math.abs(got.w100[1] - live.w100[1]) <= 2 && Math.abs(got.vis[0] - live.vis[0]) <= 2 && Math.abs(got.vis[1] - live.vis[1]) <= 2, `w100 ${got.w100} vs ${live.w100}, vis ${got.vis} vs ${live.vis}`);
+      check('R4-3 content a shadow root hid stays hidden (MDN case)', got.panel === live.panel && got.panel === 0, `${got.panel} vs live ${live.panel}`);
+      check('R4-3 shadow root and its adopted styles restored', got.dropShadow && got.dropBorder === 'rgb(4, 5, 6)', `${got.dropShadow} ${got.dropBorder}`);
+      check('R4-3 no attacker script ran from shadow content', got.flags.length === 0, got.flags.join(','));
+      check('R4-3 zero requests offline', reqs.length === 0, reqs.join(', '));
+      check('R4-7c an open popover is still shown in the export', got.pop > 0 && live.pop > 0, `${got.pop} vs ${live.pop}`);
+      check('R4-6 viewer panel notes the asset that could not be saved', /1 asset/.test(await v.locator('.panel').first().textContent().catch(() => '')));
+      // 7d: j/k work while keyboard focus is on a pin (tabbed to, not clicked: a click re-renders)
+      await v.locator('.pin').first().focus();
+      await v.keyboard.press('j');
+      check('R4-7d j works while a pin has keyboard focus', await v.locator('.pin.active').textContent().catch(() => '') === '1', errs.join(';'));
+      await v.close();
+      // 5: at phone width the viewer opens with its panel collapsed
+      const v2 = await ctx.newPage();
+      await v2.setViewportSize({ width: 390, height: 800 });
+      await v2.goto('file://' + file);
+      await v2.waitForTimeout(500);
+      check('R4-5 viewer starts collapsed at 390px', await v2.locator('.open-btn').count() === 1 && await v2.locator('.panel').count() === 0);
+      await v2.close();
+      await p.close();
+    }
+    {
+      const p = await open(A + '/r4clean.html', []);
+      const file = await exportAndCollect(sw, p, OUT);
+      const tt = await toastText(p);
+      check('R4-6 a clean page reports no lost assets', !!file && /^Exported/.test(tt) && !/asset/.test(tt), JSON.stringify(tt));
+      // 4: an unsent comment is not silently left out, and Export can't run twice at once
+      if (await p.locator('#pagepin-root .capture').count() === 0) await p.keyboard.press('c');
+      const h = await p.locator('#h').boundingBox();
+      await p.mouse.click(h.x + 5, h.y + 5);
+      await p.locator('#pagepin-root textarea[data-field="draft"]').fill('unsent');
+      let asked = 0;
+      const dismiss = (d) => { asked++; d.dismiss(); };
+      p.on('dialog', dismiss);
+      let since = new Date(Date.now() - 500).toISOString();
+      await p.locator('#pagepin-root [data-act="export"]').click();
+      await p.waitForTimeout(2000);
+      check('R4-4 export with an unsent comment asks first, and Cancel exports nothing', asked === 1 && (await downloadsSince(since)) === 0, `asked ${asked}`);
+      p.off('dialog', dismiss);
+      await p.locator('#pagepin-root [data-act="cancel-draft"]').click();
+      since = new Date(Date.now() - 500).toISOString();
+      await p.locator('#pagepin-root [data-act="export"]').dblclick();
+      await p.waitForTimeout(4000);
+      check('R4-4 a double-click exports once', (await downloadsSince(since)) === 1, String(await downloadsSince(since)));
+      await p.close();
+    }
+    {
+      // 7c: a modal dialog open at export time is visible in the export and the viewer stays usable
+      const p = await open(A + '/modal.html', seedComment('#h'));
+      await p.evaluate(() => document.getElementById('dlg').showModal());
+      await p.waitForTimeout(300);
+      const file = await exportAndCollect(sw, p, OUT);
+      const { v } = await offline(file);
+      const d = await v.evaluate(() => { const e = document.getElementById('dlg'), r = e.getBoundingClientRect(); return { h: r.height, pos: getComputedStyle(e).position, mid: Math.abs(r.top + r.height / 2 - innerHeight / 2) < 40 }; });
+      await v.locator('.pin').first().click({ timeout: 3000 }).catch(() => {});
+      check('R4-7c modal dialog keeps its centred, fixed place and pins stay clickable', d.h > 0 && d.pos === 'fixed' && d.mid && await v.locator('.pop').count() === 1, JSON.stringify(d));
+      await v.close(); await p.close();
+    }
   } finally {
     await ctx.close();
     for (const s of servers) s.close();
