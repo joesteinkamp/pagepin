@@ -13,7 +13,9 @@
   const MAX_PARALLEL = 8;
   const URL_ATTRS = ['href', 'xlink:href', 'src', 'action', 'formaction', 'data', 'poster', 'background', 'ping', 'lowsrc', 'dynsrc', 'cite', 'longdesc', 'manifest', 'codebase', 'to', 'from', 'values', 'by'];
   const NAV_ATTRS = new Set(['href', 'xlink:href', 'action', 'formaction']);
-  const DROP_ELEMENTS = 'script, noscript, template, xmp, noembed, noframes, plaintext, iframe, frame, object, embed, applet, portal, base, audio, track, source:not(picture > source)';
+  // A <template> survives only as a declarative shadow root, and its content is sanitized too.
+  const DSD = 'template[shadowrootmode="open" i], template[shadowrootmode="closed" i]';
+  const DROP_ELEMENTS = 'script, noscript, template:not([shadowrootmode="open" i]):not([shadowrootmode="closed" i]), xmp, noembed, noframes, plaintext, iframe, frame, object, embed, applet, portal, base, audio, track, source:not(picture > source)';
   const SECRET_AUTOCOMPLETE = /cc-|one-time-code|password/i;
   const SECRET_TOKENS = new Set(['pass', 'password', 'passwd', 'passcode', 'pwd', 'pw', 'secret', 'token', 'otp', 'totp', 'mfa', 'cvv', 'cvc', 'csc', 'ssn', 'pin', 'csrf', 'xsrf', 'nonce', 'apikey', 'key']);
   const tokensOf = (str) => String(str).replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
@@ -34,6 +36,7 @@
   // ---------------- asset fetching ----------------
   function makeFetcher() {
     const cache = new Map();
+    const failed = new Set(); // URLs that came back empty; reported to the user after export
     let active = 0;
     const queue = [];
     const pump = () => {
@@ -43,7 +46,7 @@
         job().finally(() => { active--; pump(); });
       }
     };
-    return function fetchAsset(url, asText = false) {
+    const fetchAsset = function fetchAsset(url, asText = false) {
       if (!url || !/^(https?|file):/i.test(url)) return Promise.resolve(null);
       const key = (asText ? 'T|' : 'B|') + url;
       if (cache.has(key)) return cache.get(key);
@@ -63,6 +66,7 @@
           let out = null;
           if (sameOrigin) out = await fetchSameOrigin(url, asText).catch(() => null);
           if (out == null) out = await viaWorker();
+          if (out == null) failed.add(url);
           resolve(out);
         });
         pump();
@@ -70,6 +74,8 @@
       cache.set(key, p);
       return p;
     };
+    fetchAsset.failed = failed;
+    return fetchAsset;
   }
 
   async function fetchSameOrigin(url, asText) {
@@ -190,7 +196,7 @@
     });
     for (const id of keepIds) { const n = doc.getElementById(id); if (n) kill(n); }
     // Comments are harmless but can hide markup-looking text; drop them (not counted).
-    const tw = doc.createTreeWalker(doc, NodeFilter.SHOW_COMMENT);
+    const tw = (doc.ownerDocument || doc).createTreeWalker(doc, NodeFilter.SHOW_COMMENT); // doc may be a template's content
     const comments = [];
     while (tw.nextNode()) comments.push(tw.currentNode);
     comments.forEach((c) => c.remove());
@@ -223,6 +229,10 @@
         }
       }
     }
+    // Declarative shadow roots: DOMParser keeps them as inert templates and querySelectorAll
+    // never enters template content, but the recipient's browser attaches and renders them. So
+    // their content gets the same treatment, recursively.
+    for (const t of doc.querySelectorAll(DSD)) removed += sanitizeTree(t.content, { keepIds, csp: null });
     return removed;
   }
 
@@ -246,8 +256,16 @@
     }
     return out;
   }
+  // An escape in CSS only ever produces part of a name, never syntax: `\75rl(` is the function
+  // url(, but `\(` is a literal paren inside an identifier. So decode name characters and turn
+  // anything else into "_". Tailwind's `.bg-\[url\(\'/x.svg\'\)\]` then reads as a name, not a load,
+  // while `\75rl(…)` and `@\69mport` still decode to what the browser will act on.
   function decodeCssEscapes(t) {
-    return String(t).replace(/\\([0-9a-fA-F]{1,6})\s?/g, (m, h) => { try { return String.fromCodePoint(parseInt(h, 16)); } catch { return ''; } }).replace(/\\(.)/g, '$1');
+    const nameChar = (ch) => /[A-Za-z0-9_-]/.test(ch) || ch.codePointAt(0) >= 0x80;
+    return String(t).replace(/\\([0-9a-fA-F]{1,6})[ \t\n\r\f]?|\\([^\n\r\f0-9a-fA-F])/g, (m, hex, ch) => {
+      if (hex) { const cp = parseInt(hex, 16); ch = cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) ? String.fromCodePoint(cp) : '\ufffd'; }
+      return nameChar(ch) ? ch : '_';
+    });
   }
   function hasRemoteCss(t) {
     if (!t) return false;
@@ -346,25 +364,62 @@
     const marks = [];
     const mark = (el, k, v) => { el.setAttribute(k, v); marks.push([el, k]); };
 
+    // Shadow roots, open and closed, pre-order (a host comes before hosts inside its root). Only
+    // elements that can carry an author shadow root count, which skips the browser's own roots
+    // inside <input>, <video>, <details> and the like.
+    const SHADOW_HOST = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/;
+    const rootOf = (el) => { try { return (chrome.dom && chrome.dom.openOrClosedShadowRoot) ? chrome.dom.openOrClosedShadowRoot(el) : el.shadowRoot; } catch { return el.shadowRoot; } };
+    const hosts = [];
+    const findHosts = (scope) => {
+      for (const el of scope.querySelectorAll('*')) {
+        if (hostIds.includes(el.id) || !(el.localName.includes('-') || SHADOW_HOST.test(el.localName))) continue;
+        const r = rootOf(el);
+        if (r) { hosts.push({ el, root: r }); findHosts(r); }
+      }
+    };
+    findHosts(doc);
+    const scopes = [doc, ...hosts.map((h) => h.root)];
+    const qsaDeep = (sel) => { try { return scopes.flatMap((sc) => [...sc.querySelectorAll(sel)]); } catch { return []; } };
+
     // 1. Tag originals so we can find their twins in the clone.
     comments.forEach((c) => {
       const el = resolveAnchorEl(c.anchor);
       if (el) mark(el, 'data-pp-anchor', ((el.getAttribute('data-pp-anchor') || '') + ' ' + c.id).trim());
     });
-    const sheets = [...doc.styleSheets];
+    const sheets = [...doc.styleSheets, ...hosts.flatMap((h) => [...h.root.styleSheets])];
     sheets.forEach((s, i) => { if (s.ownerNode && s.ownerNode.nodeType === 1) mark(s.ownerNode, 'data-pp-sheet', i); });
-    const imgs = [...doc.querySelectorAll('img, input[type="image" i]')];
+    const imgs = qsaDeep('img, input[type="image" i]');
     imgs.forEach((img, i) => mark(img, 'data-pp-img', i));
-    const canv = [...doc.querySelectorAll('canvas')];
+    const canv = qsaDeep('canvas');
     canv.forEach((c, i) => mark(c, 'data-pp-canvas', i));
-    const fields = [...doc.querySelectorAll('input, textarea, select')];
+    const fields = qsaDeep('input, textarea, select');
     fields.forEach((f, i) => mark(f, 'data-pp-field', i));
+    const frames = qsaDeep('iframe, frame, object, embed');
+    frames.forEach((f, i) => mark(f, 'data-pp-frame', i));
+    hosts.forEach((h, i) => mark(h.el, 'data-pp-host', i));
+    // Top-layer state is lost in a static copy: remember open popovers and modal dialogs.
+    qsaDeep(':popover-open').forEach((el) => mark(el, 'data-pp-popover', ''));
+    qsaDeep('dialog:modal').forEach((el) => mark(el, 'data-pp-modal', ''));
 
     // 2. Inert clone: no custom-element upgrades, no resource loads, no page code.
     const inert = doc.implementation.createHTMLDocument('');
     let clone;
-    try { clone = inert.importNode(doc.documentElement, true); }
-    finally { marks.forEach(([el, k]) => el.removeAttribute(k)); }
+    try {
+      clone = inert.importNode(doc.documentElement, true);
+      // Each shadow root's children go into a stand-in element inside its host, so every pass
+      // below (secrets, images, styles, frames) reaches them. They become
+      // <template shadowrootmode> at the end.
+      hosts.forEach((h, i) => {
+        const twin = clone.querySelector(`[data-pp-host="${i}"]`);
+        if (!twin) return;
+        twin.removeAttribute('data-pp-host');
+        const box = inert.createElement('pp-shadow-root');
+        box.setAttribute('data-mode', h.root.mode === 'closed' ? 'closed' : 'open');
+        box.setAttribute('data-host', String(i));
+        for (const n of h.root.childNodes) box.appendChild(inert.importNode(n, true));
+        twin.prepend(box);
+      });
+    } finally { marks.forEach(([el, k]) => el.removeAttribute(k)); }
     inert.replaceChild(clone, inert.documentElement);
     const $$ = (sel) => [...clone.querySelectorAll(sel)];
 
@@ -456,7 +511,10 @@
       };
       jobs.push((async () => {
         if (isData(src)) return apply(src);
-        const d = (/^blob:/i.test(src) ? null : await fetchAsset(src)) || rasterize(o);
+        const fetched = /^blob:/i.test(src) ? null : await fetchAsset(src);
+        const d = fetched || rasterize(o);
+        // Not a loss if we rescued the pixels, or if the image was already broken on the page.
+        if (!fetched && (d || !o.complete || !o.naturalWidth)) fetchAsset.failed.delete(src);
         if (d) return apply(d);
         // Never leave a remote URL (it would phone home when the export is opened): keep the box.
         const r = o.getBoundingClientRect();
@@ -471,14 +529,25 @@
       v.querySelectorAll('source, track').forEach((s) => s.remove());
       if (poster) jobs.push(fetchAsset(abs(poster, doc.baseURI)).then((d) => (d ? v.setAttribute('poster', d) : v.removeAttribute('poster'))));
     });
-    $$('iframe, object, embed').forEach((f) => {
+    // Embeds can't be captured, so each becomes a box of its live size naming the host only (a
+    // full URL can carry tokens). Hidden and 0×0 ones (trackers, payment and captcha frames) go.
+    $$('iframe, frame, object, embed').forEach((f) => {
+      const o = frames[+f.getAttribute('data-pp-frame')];
+      const cs = o && getComputedStyle(o);
+      if (!o || cs.display === 'none' || !o.offsetWidth || !o.offsetHeight) { f.remove(); return; }
+      let where = '';
+      try { where = new URL(o.getAttribute('src') || o.getAttribute('data') || '', doc.baseURI).hostname; } catch {}
       const ph = inert.createElement('div');
-      const src = f.getAttribute('src') || f.getAttribute('data') || '';
-      const w = f.getAttribute('width'), h = f.getAttribute('height');
-      ph.setAttribute('style', `${f.getAttribute('style') || ''};display:flex;align-items:center;justify-content:center;background:#f1f1f4;color:#777;font:12px system-ui;border:1px dashed #ccc;box-sizing:border-box;width:${w ? (/%$/.test(w) ? w : w + 'px') : '100%'};height:${h ? (/%$/.test(h) ? h : h + 'px') : '150px'}`);
+      ph.setAttribute('style', `${f.getAttribute('style') || ''};display:${/inline/.test(cs.display) ? 'inline-flex' : 'flex'};align-items:center;justify-content:center;background:#f1f1f4;color:#777;font:12px system-ui;border:1px dashed #ccc;box-sizing:border-box;overflow:hidden;width:${o.offsetWidth}px;height:${o.offsetHeight}px;max-width:100%${cs.visibility === 'hidden' ? ';visibility:hidden' : ''}`);
       for (const k of ['class', 'id', 'data-pp-anchor']) if (f.hasAttribute(k)) ph.setAttribute(k, f.getAttribute(k));
-      ph.textContent = 'Embedded content' + (src ? ': ' + src.slice(0, 80) : '');
+      ph.textContent = 'Embedded content' + (where ? ' · ' + where : '');
       f.replaceWith(ph);
+    });
+    // Modal dialogs: keep them open, centred and above the page, without making the viewer inert.
+    $$('[data-pp-modal]').forEach((d) => {
+      d.removeAttribute('data-pp-modal');
+      d.setAttribute('open', '');
+      d.setAttribute('style', `${d.getAttribute('style') || ''};position:fixed;inset:0;margin:auto;max-width:calc(100% - 6px - 2em);max-height:calc(100% - 6px - 2em);overflow:auto;z-index:2147483646`);
     });
     // SVG <image>/<feImage> hrefs
     $$('image, feImage, feimage').forEach((im) => {
@@ -536,8 +605,15 @@
     });
 
     // 6. Stylesheets, in document order, replaced in place.
-    const sheetCss = await Promise.all(sheets.map((s) => (s.disabled ? '' : sheetText(s, fetchAsset))));
-    const adoptedCss = await Promise.all((doc.adoptedStyleSheets || []).map((s) => sheetText(s, fetchAsset)));
+    const textCache = new Map(); // web components share one adopted sheet across instances
+    const textOf = (s) => { if (!textCache.has(s)) textCache.set(s, sheetText(s, fetchAsset)); return textCache.get(s); };
+    const sheetCss = await Promise.all(sheets.map((s) => (s.disabled ? '' : textOf(s))));
+    const adoptedCss = await Promise.all((doc.adoptedStyleSheets || []).map(textOf));
+    const hostAdopted = await Promise.all(hosts.map((h) => Promise.all((h.root.adoptedStyleSheets || []).map(textOf))));
+    // A sheet that would still load something remote is emptied here (the sanitizer would drop
+    // it anyway) and counted, so the user hears about it.
+    let lostSheets = 0;
+    const safeCss = (css) => { if (hasRemoteCss(css) || hasRemoteCss(decodeCssEscapes(css))) { lostSheets++; return ''; } return css; };
     await Promise.all(jobs);
     $$('style:not([data-pp-sheet])').forEach((n) => n.remove()); // no sheet = not CSS we can vouch for
     $$('[data-pp-sheet]').forEach((n) => {
@@ -546,7 +622,7 @@
       const st = svg ? inert.createElementNS(n.namespaceURI, 'style') : inert.createElement('style');
       const media = sheets[i].media && sheets[i].media.mediaText;
       if (media && media !== 'all') st.setAttribute('media', media);
-      st.textContent = cssForStyle(sheetCss[i] || '', svg);
+      st.textContent = cssForStyle(safeCss(sheetCss[i] || ''), svg);
       n.replaceWith(st);
     });
     $$('link[rel~="stylesheet" i]').forEach((n) => n.remove()); // disabled / alternate leftovers
@@ -557,8 +633,20 @@
     if (adoptedCss.length) {
       // Adopted sheets cascade after every <style>/<link>, so they go last.
       const st = inert.createElement('style');
-      st.textContent = cssForStyle(adoptedCss.join('\n'), false);
+      st.textContent = cssForStyle(safeCss(adoptedCss.join('\n')), false);
       body.appendChild(st);
+    }
+    // Shadow roots: adopted sheets cascade last inside their root; then each stand-in becomes a
+    // declarative shadow root, innermost first so nested roots travel inside their parent's.
+    for (const box of $$('pp-shadow-root')) {
+      const css = (hostAdopted[+box.getAttribute('data-host')] || []).join('\n');
+      if (css.trim()) { const st = inert.createElement('style'); st.textContent = cssForStyle(safeCss(css), false); box.appendChild(st); }
+    }
+    for (const box of $$('pp-shadow-root').reverse()) {
+      const t = inert.createElement('template');
+      t.setAttribute('shadowrootmode', box.getAttribute('data-mode') === 'closed' ? 'closed' : 'open');
+      while (box.firstChild) t.content.appendChild(box.firstChild);
+      box.replaceWith(t);
     }
     const meta = inert.createElement('meta');
     meta.setAttribute('charset', 'utf-8');
@@ -577,6 +665,7 @@
       title: doc.title,
       capturedAt: Date.now(),
       viewport: { w: innerWidth, h: innerHeight },
+      dropped: fetchAsset.failed.size + lostSheets,
       comments: comments.map((c) => ({ ...c, anchor: { rx: c.anchor.rx, ry: c.anchor.ry, x: c.anchor.x, y: c.anchor.y } })),
     };
     const jsonSafe = (v) => JSON.stringify(v).replace(/</g, '\\u003c');
@@ -611,6 +700,6 @@
     if (sanitizeTree(verify, opts) !== 0) throw new Error('snapshot failed final safety check');
 
     const banner = `<!-- Saved by PagePin from ${pageUrl.replace(/--/g, '%2D%2D').replace(/>/g, '%3E')} on ${new Date().toISOString()} -->`;
-    return doctype + banner + '\n' + html.slice(doctype.length);
+    return { html: doctype + banner + '\n' + html.slice(doctype.length), dropped: data.dropped };
   };
 })();

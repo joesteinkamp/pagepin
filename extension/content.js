@@ -39,8 +39,8 @@
 .bar .count { min-width:18px; height:18px; padding:0 5px; border-radius:9px; background:#3a3a42; font-size:11px; line-height:18px; text-align:center; }
 .bar svg { width:16px; height:16px; }
 .kbd { opacity:.55; font-size:11px; }
-.pop { position:absolute; width:300px; background:var(--surface); border:1px solid var(--line); border-radius:12px;
-  box-shadow:var(--shadow); pointer-events:auto; z-index:2; overflow:hidden; }
+.pop { position:absolute; width:300px; max-height:calc(100vh - 24px); background:var(--surface); border:1px solid var(--line); border-radius:12px;
+  box-shadow:var(--shadow); pointer-events:auto; z-index:2; overflow:auto; overscroll-behavior:contain; }
 .msg { padding:12px 14px; border-bottom:1px solid var(--line); }
 .msg:last-of-type { border-bottom:0; }
 .who { display:flex; align-items:center; gap:8px; margin-bottom:4px; }
@@ -334,6 +334,9 @@
     // `change` is not composed, so it never reaches the window-capture isolator.
     root.addEventListener('change', onChange);
     ui = { layer: root.querySelector('.layer'), pins: root.querySelector('.pins'), float: root.querySelector('.float') };
+    // On an element, not the shadow root: Chrome makes root-level wheel listeners passive, and the
+    // page has already scrolled by the time they run.
+    ui.layer.addEventListener('wheel', onCaptureWheel, { passive: false });
   }
   function attach(parent = document.documentElement) {
     if (host.showPopover && host.matches(':popover-open')) { try { host.hidePopover(); } catch {} }
@@ -386,6 +389,7 @@
       html.push(`<div class="pin draft" style="left:${p.x}px;top:${p.y}px">+</div>`);
     }
     ui.pins.innerHTML = html.join('') + popHtml();
+    fitPop();
     const draft = ui.pins.querySelector('textarea[data-field="draft"]');
     const reply = ui.pins.querySelector('textarea[data-field="reply"]');
     if (draft && keep.draft) { draft.value = keep.draft; ui.pins.querySelector('[data-act="post"]').disabled = !keep.draft.trim(); }
@@ -395,6 +399,15 @@
       const ta = draft || reply;
       if (ta) ta.focus({ preventScroll: true });
     }
+  }
+
+  // popPos guesses before the popover exists; once rendered, pull it up so its bottom is on screen.
+  function fitPop() {
+    const pop = ui.pins.querySelector('.pop');
+    if (!pop) return;
+    const vh = innerHeight / zoom(), top = parseFloat(pop.style.top) || 0;
+    const fit = Math.max(12, Math.min(top, vh - pop.offsetHeight - 12));
+    if (fit !== top) pop.style.top = fit + 'px';
   }
 
   function popHtml() {
@@ -519,7 +532,12 @@
         if (state.openId !== id && !okToDiscard()) return;
         state.draft = null; state.openId = id; state.confirmDelete = null;
         render();
-        root.querySelector('.pin.active')?.scrollIntoView({ block: 'center', inline: 'nearest', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+        // Pins live in a fixed top-layer host, so scrolling the pin itself moves nothing: scroll
+        // its anchor (or, with the anchor gone, the saved document position) into view.
+        const c = byId(id), behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+        const el = c && resolveAnchorEl(c.anchor);
+        if (el && el.isConnected) el.scrollIntoView({ block: 'center', inline: 'nearest', behavior });
+        else if (c) scrollTo({ top: Math.max(0, c.anchor.y - innerHeight / 2), behavior });
         break;
       }
       case 'close': closePop(); break;
@@ -544,7 +562,11 @@
       case 'reply': reply(); break;
       case 'mode': setMode(!state.mode); break;
       case 'panel': state.panel = !state.panel; render(); break;
-      case 'export': exportHtml(); break;
+      case 'export':
+        if (state.exporting) return;
+        if (typedText() && !confirm('Export without the comment you\'re typing? It stays here so you can post it after.')) return;
+        exportHtml();
+        break;
       case 'quit': if (okToDiscard()) toggle(); break;
     }
   }
@@ -556,6 +578,26 @@
     if (f === 'author') {
       state.author = t.value.trim() || 'Me';
       chrome.storage.local.set({ [AUTHOR_KEY]: state.author });
+    }
+  }
+
+  // In comment mode a full-screen capture layer covers the page, so wheel events would only ever
+  // scroll the document. Hand them to the innermost scroll box under the pointer instead.
+  function onCaptureWheel(e) {
+    const t = realTarget(e);
+    if (!t.classList || !t.classList.contains('capture')) return;
+    const k = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? innerHeight : 1;
+    const dx = e.deltaX * k, dy = e.deltaY * k;
+    const under = document.elementsFromPoint(e.clientX, e.clientY).find((n) => n !== host && !host.contains(n));
+    const top = document.scrollingElement || document.documentElement;
+    for (let n = under; n && n !== top && n !== document.body; n = n.parentElement || (n.getRootNode() && n.getRootNode().host)) {
+      const cs = getComputedStyle(n);
+      const can = (ov, size, client, pos, d) => d && /(auto|scroll|overlay)/.test(ov) && size > client + 1 && (d > 0 ? pos + client < size - 1 : pos > 0);
+      if (can(cs.overflowY, n.scrollHeight, n.clientHeight, n.scrollTop, dy) || can(cs.overflowX, n.scrollWidth, n.clientWidth, n.scrollLeft, dx)) {
+        e.preventDefault();
+        n.scrollBy(dx, dy);
+        return;
+      }
     }
   }
 
@@ -634,6 +676,7 @@
     if (cur && pop) {
       const p = pinPos(cur), pos = popPos(p);
       pop.style.left = pos.left + 'px'; pop.style.top = pos.top + 'px';
+      fitPop();
       const d = ui.pins.querySelector('.pin.draft');
       if (d) { d.style.left = p.x + 'px'; d.style.top = p.y + 'px'; }
     }
@@ -709,18 +752,26 @@
   }
 
   async function exportHtml() {
+    if (state.exporting) return;
+    state.exporting = true;
     const t = toast('Building snapshot…', 0);
     try {
-      const html = await snapshot();
+      const { html, dropped } = await snapshot();
       const filename = `pagepin-${(location.hostname || 'page').replace(/[^a-z0-9.-]/gi, '_')}-${localStamp()}.html`;
       const res = await deliver(html, filename);
       t.remove();
       if (!res || res.error) throw new Error(res ? res.error : 'no response from extension');
-      toast(`Exported ${state.comments.length} comment${state.comments.length === 1 ? '' : 's'} · ${(html.length / 1024 / 1024).toFixed(1)} MB`);
+      const base = `Exported ${state.comments.length} comment${state.comments.length === 1 ? '' : 's'} · ${(html.length / 1024 / 1024).toFixed(1)} MB`;
+      // Say when something couldn't be saved, so a blank image or unstyled section in the file
+      // isn't a surprise later.
+      if (dropped) toast(`${base} · ${dropped} asset${dropped === 1 ? '' : 's'} couldn't be saved`, 7000);
+      else toast(base);
     } catch (e) {
       console.error('PagePin export failed', e);
       t.remove();
       toast('Export failed: ' + (e && e.message || e), 6000);
+    } finally {
+      state.exporting = false;
     }
   }
   async function sha256(text) {

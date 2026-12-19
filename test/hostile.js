@@ -465,7 +465,7 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
       await p.close();
     }
     // ---- Round 4 (verify gaps 1-7) ----
-    const downloadsSince = (since) => sw.evaluate((s) => chrome.downloads.search({ startedAfter: s }).then((d) => d.length), since);
+    const downloadCount = () => sw.evaluate(() => chrome.downloads.search({}).then((d) => d.length));
     const toastText = (p) => p.locator('#pagepin-root .toast').first().textContent({ timeout: 4000 }).catch(() => '');
     {
       const thread = Array.from({ length: 40 }, (_, i) => ({ text: 'reply ' + i, author: 'R', createdAt: Date.now() }));
@@ -503,10 +503,12 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
       await p.waitForTimeout(400);
       check('R4-7e wheel over an inner scroll box scrolls it in comment mode', (await p.evaluate(() => document.getElementById('sb').scrollTop)) > 0);
       await p.keyboard.press('c');
-      const since = new Date(Date.now() - 1000).toISOString();
       const file = await exportAndCollect(sw, p, OUT);
       const tt = await toastText(p);
-      check('R4-6 toast says an asset could not be saved', /1 asset/.test(tt), JSON.stringify(tt));
+      // 2 = beacon.png (loads for the page, refused to the extension) + the shadow @import of a
+      // 404 sheet, which can't be told apart from an unreadable cross-origin one. The two images
+      // with src="x" were broken on the live page too, so they are not counted.
+      check('R4-6 toast says what could not be saved', /· 2 assets couldn't be saved/.test(tt), JSON.stringify(tt));
       const html = fs.readFileSync(file, 'utf8');
       check('R4-2 no iframe URL tokens in the export', !/SECRET-TOK-[6-9]/.test(html));
       check('R4-2 no "pxpx" sizes', !/pxpx/.test(html));
@@ -535,7 +537,7 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
       check('R4-3 no attacker script ran from shadow content', got.flags.length === 0, got.flags.join(','));
       check('R4-3 zero requests offline', reqs.length === 0, reqs.join(', '));
       check('R4-7c an open popover is still shown in the export', got.pop > 0 && live.pop > 0, `${got.pop} vs ${live.pop}`);
-      check('R4-6 viewer panel notes the asset that could not be saved', /1 asset/.test(await v.locator('.panel').first().textContent().catch(() => '')));
+      check('R4-6 viewer panel notes what could not be saved', /2 assets couldn't be saved/.test(await v.locator('.panel').first().textContent().catch(() => '')));
       // 7d: j/k work while keyboard focus is on a pin (tabbed to, not clicked: a click re-renders)
       await v.locator('.pin').first().focus();
       await v.keyboard.press('j');
@@ -563,16 +565,16 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
       let asked = 0;
       const dismiss = (d) => { asked++; d.dismiss(); };
       p.on('dialog', dismiss);
-      let since = new Date(Date.now() - 500).toISOString();
+      let before = await downloadCount();
       await p.locator('#pagepin-root [data-act="export"]').click();
       await p.waitForTimeout(2000);
-      check('R4-4 export with an unsent comment asks first, and Cancel exports nothing', asked === 1 && (await downloadsSince(since)) === 0, `asked ${asked}`);
+      check('R4-4 export with an unsent comment asks first, and Cancel exports nothing', asked === 1 && (await downloadCount()) === before, `asked ${asked}`);
       p.off('dialog', dismiss);
       await p.locator('#pagepin-root [data-act="cancel-draft"]').click();
-      since = new Date(Date.now() - 500).toISOString();
+      before = await downloadCount();
       await p.locator('#pagepin-root [data-act="export"]').dblclick();
       await p.waitForTimeout(4000);
-      check('R4-4 a double-click exports once', (await downloadsSince(since)) === 1, String(await downloadsSince(since)));
+      check('R4-4 a double-click exports once', (await downloadCount()) - before === 1, String((await downloadCount()) - before));
       await p.close();
     }
     {

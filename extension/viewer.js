@@ -7,9 +7,10 @@ globalThis.__pagepinViewer = function pagepinViewer(DATA, CSS) {
   const initials = (n) => (n || '?').trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join('').toUpperCase();
   const fmt = (t) => new Date(t).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
   const X = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>';
-  const S = { open: null, showResolved: true, hidden: false, panel: true };
+  const S = { open: null, showResolved: true, hidden: false, panel: !(window.matchMedia && matchMedia('(max-width: 599px)').matches) };
   const VIEW_CSS = `
-    .panel { bottom:16px; }
+    .panel { bottom:16px; width:min(320px, calc(100vw - 32px)); }
+    .warn { color:#b54708; }
     .item .who { margin:0; }
     .src { color:var(--accent); text-decoration:none; }
     .src:hover { text-decoration:underline; }
@@ -29,6 +30,7 @@ globalThis.__pagepinViewer = function pagepinViewer(DATA, CSS) {
   const floatRoot = floatHost.attachShadow({ mode: 'open' });
   floatRoot.innerHTML = `<style>${CSS}${VIEW_CSS}</style><div class="pp"><div class="float"></div></div>`;
   document.documentElement.append(pinHost, floatHost);
+  for (const el of document.querySelectorAll('[data-pp-popover]')) { try { el.showPopover(); } catch {} }
   if (floatHost.showPopover) { floatHost.setAttribute('popover', 'manual'); try { floatHost.showPopover(); } catch {} }
   const pinsEl = pinRoot.querySelector('.pins'), floatEl = floatRoot.querySelector('.float');
 
@@ -100,6 +102,7 @@ globalThis.__pagepinViewer = function pagepinViewer(DATA, CSS) {
       <button class="ib" data-act="panel" aria-label="Collapse panel" title="Collapse">${X}</button></div>
       <div class="sub"><a class="src" href="${esc(DATA.url)}" target="_blank" rel="noopener noreferrer">${esc(DATA.title || DATA.url)}</a></div>
       <div class="sub">Captured ${fmt(DATA.capturedAt)} at ${Number(DATA.viewport.w)}px wide</div>
+      ${DATA.dropped ? `<div class="sub warn" title="Images or styles that couldn't be downloaded appear blank">${Number(DATA.dropped)} asset${DATA.dropped === 1 ? '' : 's'} couldn't be saved</div>` : ''}
       <div class="tools"><label><input type="checkbox" data-act="resolved" ${S.showResolved ? 'checked' : ''}> Show resolved</label>
       <label><input type="checkbox" data-act="hide" ${S.hidden ? 'checked' : ''}> Hide pins</label></div></header>
       <div class="list">${items.length ? items.map((c) => `<div class="item${c.resolved ? ' resolved' : ''}${S.open === c.id ? ' active' : ''}" tabindex="0" data-act="focus" data-id="${esc(c.id)}">
@@ -141,7 +144,7 @@ globalThis.__pagepinViewer = function pagepinViewer(DATA, CSS) {
   });
   floatRoot.addEventListener('keydown', (e) => { if (e.key === 'Enter' && e.target.dataset.act === 'focus') focus(e.target.dataset.id); });
   document.addEventListener('keydown', (e) => {
-    if (e.target !== document.body && e.target !== document.documentElement && !floatHost.contains(e.target)) return;
+    if (e.target !== document.body && e.target !== document.documentElement && !floatHost.contains(e.target) && !pinHost.contains(e.target)) return;
     const list = vis();
     if (e.key === 'Escape') { S.open = null; render(); }
     if ((e.key === 'j' || e.key === 'k') && list.length) {
