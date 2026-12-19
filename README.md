@@ -50,7 +50,10 @@ top of open modal dialogs.
 ### How the export stays safe
 
 1. The page is cloned into an **inert document**, so page code (e.g. custom-element
-   constructors) never runs against the copy and nothing loads while it's processed.
+   constructors) never runs against the copy and nothing loads while it's processed. The live
+   page is never written to (originals are paired with their copies by walking both trees), so
+   page code can't watch the export happen or steer it. The copy is then re-parsed once, so every
+   later step sees the elements the recipient's parser will build, not ones script made by hand.
 2. Assets are fetched by the service worker; **cross-origin requests never carry cookies**.
 3. The result is serialized, **re-parsed with `DOMParser` and sanitized until stable**, so the
    sanitizer judges exactly the tree the recipient's browser will build (`</style>` breakouts,
@@ -58,7 +61,8 @@ top of open modal dialogs.
 4. The export carries a strict **Content-Security-Policy**: only the viewer script (by hash)
    and inline `data:` assets may load. Assets that couldn't be inlined become blank boxes, never
    remote URLs, so opening an export makes **zero network requests** (no beacons, no font-based
-   leaks of comment text). Before serializing, the tree is normalized to `html > head, body` so
+   leaks of comment text). CSS is checked by a small tokenizer rather than regexes, so strings,
+   escapes, comments and `image-set()`/`var()` are read the way the browser reads them. Before serializing, the tree is normalized to `html > head, body` so
    page-placed nodes can't push the CSP out of `<head>`, and the final file is checked to have
    it there. Remote resource URLs anywhere (attributes, inline styles, `<style>`) are removed
    by the sanitizer, so the CSP is a second line of defence rather than the only one.
@@ -74,8 +78,9 @@ top of open modal dialogs.
   components' code doesn't run in the export: elements stay undefined custom elements, so a site
   that hides `:not(:defined)` elements will hide them there too
 - Closed shadow roots aren't read: other extensions (password managers among them) use them to
-  keep their UI private. Text typed into fields inside shadow roots isn't exported either, since
-  a component's field names live on its host and a show-password toggle there can't be seen
+  keep their UI private. Nothing typed inside shadow roots is exported either (field values,
+  selections, editable regions, `<output>`), since a component's field names live on its host and
+  a show-password toggle there can't be seen; custom-element hosts lose their `value` attribute
 - `<iframe>`/`<object>`/`<embed>` become placeholders of their on-screen size naming only the
   host (hidden and 0×0 ones are dropped); `<audio>` is dropped
 - Open modal dialogs and `popover="manual"` popovers are captured open. An auto popover (most

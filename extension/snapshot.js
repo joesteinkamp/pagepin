@@ -14,8 +14,8 @@
   const URL_ATTRS = ['href', 'xlink:href', 'src', 'action', 'formaction', 'data', 'poster', 'background', 'ping', 'lowsrc', 'dynsrc', 'cite', 'longdesc', 'manifest', 'codebase', 'to', 'from', 'values', 'by'];
   const NAV_ATTRS = new Set(['href', 'xlink:href', 'action', 'formaction']);
   // A <template> survives only as a declarative shadow root, and its content is sanitized too.
-  const DSD = 'template[shadowrootmode="open" i], template[shadowrootmode="closed" i]';
-  const DROP_ELEMENTS = 'script, noscript, template:not([shadowrootmode="open" i]):not([shadowrootmode="closed" i]), xmp, noembed, noframes, plaintext, iframe, frame, object, embed, applet, portal, base, audio, track, source:not(picture > source)';
+  const DSD = 'template[shadowrootmode="open" i]';
+  const DROP_ELEMENTS = 'script, noscript, template:not([shadowrootmode="open" i]), xmp, noembed, noframes, plaintext, iframe, frame, object, embed, applet, portal, base, audio, track, source:not(picture > source)';
   const SECRET_AUTOCOMPLETE = /cc-|one-time-code|password/i;
   const SECRET_TOKENS = new Set(['pass', 'password', 'passwd', 'passcode', 'pwd', 'pw', 'secret', 'token', 'otp', 'totp', 'mfa', 'cvv', 'cvc', 'csc', 'ssn', 'pin', 'csrf', 'xsrf', 'nonce', 'apikey', 'key']);
   const tokensOf = (str) => String(str).replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
@@ -181,7 +181,7 @@
 
   // ---------------- sanitizer (runs on a DOMParser-parsed tree) ----------------
   // Returns how many dangerous things it removed; 0 means the tree was already safe.
-  function sanitizeTree(doc, { keepIds = [], csp = null } = {}) {
+  function sanitizeTree(doc, { keepIds = [], csp = null, rootMark = null } = {}) {
     let removed = 0;
     const kill = (n) => { n.remove(); removed++; };
     doc.querySelectorAll(DROP_ELEMENTS).forEach(kill);
@@ -196,7 +196,13 @@
     doc.querySelectorAll('animate, set, animateMotion, animateTransform').forEach((a) => {
       if (/href/i.test(a.getAttribute('attributeName') || '') || a.localName === 'animateMotion') kill(a);
     });
-    for (const id of keepIds) { const n = doc.getElementById(id); if (n) kill(n); }
+    for (const id of keepIds) { const n = doc.getElementById ? doc.getElementById(id) : doc.querySelector('#' + CSS.escape(id)); if (n) kill(n); }
+    // Secrets, judged again on what the recipient's parser builds.
+    doc.querySelectorAll('meta[name*="csrf" i], meta[name*="token" i], meta[name*="nonce" i]').forEach(kill);
+    for (const f of doc.querySelectorAll('input[value]')) {
+      if (/^(password|hidden|file)$/i.test(f.getAttribute('type') || '') || SECRET_AUTOCOMPLETE.test(f.getAttribute('autocomplete') || '')
+        || tokensOf((f.getAttribute('name') || '') + ' ' + (f.getAttribute('id') || '')).some((x) => SECRET_TOKENS.has(x))) { f.removeAttribute('value'); removed++; }
+    }
     // Comments are harmless but can hide markup-looking text; drop them (not counted).
     const tw = (doc.ownerDocument || doc).createTreeWalker(doc, NodeFilter.SHOW_COMMENT); // doc may be a template's content
     const comments = [];
@@ -206,19 +212,19 @@
     //    structural surprises can never turn into requests when the export is opened.
     doc.querySelectorAll('style').forEach((st) => {
       const t = st.textContent;
-      if (hasRemoteCss(t) || hasRemoteCss(decodeCssEscapes(t))) kill(st);
+      if (hasRemoteCss(t)) kill(st);
     });
     for (const el of doc.querySelectorAll('[style]')) {
       const raw = el.getAttribute('style');
-      if (hasRemoteCss(raw) || hasRemoteCss(decodeCssEscapes(raw)) || hasRemoteCss(el.style ? el.style.cssText : '')) { el.removeAttribute('style'); removed++; }
+      if (hasRemoteCss(raw) ||hasRemoteCss(el.style ? el.style.cssText : '')) { el.removeAttribute('style'); removed++; }
     }
     for (const el of doc.querySelectorAll('*')) {
       const tag = el.localName;
       for (const at of [...el.attributes]) {
         const name = at.name.toLowerCase();
         if (RESOURCE_ATTRS.has(name) && !(NAVIGATING.test(tag) && (name === 'href' || name === 'xlink:href'))) {
-          const vals = name === 'srcset' ? srcsetUrls(at.value) : [at.value];
-          if (vals.some((v) => v.trim() && !isData(v) && !isFragment(v))) { el.removeAttribute(at.name); removed++; continue; }
+          const bad = name === 'srcset' ? !OUR_SRCSET.test(at.value.trim()) : (at.value.trim() && !isData(at.value) && !isFragment(at.value));
+          if (bad) { el.removeAttribute(at.name); removed++; continue; }
         }
       }
       for (const at of [...el.attributes]) {
@@ -235,77 +241,94 @@
     // never enters template content, but the recipient's browser attaches and renders them. So
     // their content gets the same treatment, recursively.
     for (const t of doc.querySelectorAll(DSD)) {
-      if (!t.content || t.namespaceURI !== 'http://www.w3.org/1999/xhtml') { t.remove(); removed++; continue; } // foreign-content <template>
-      removed += sanitizeTree(t.content, { keepIds, csp: null });
+      // foreign-content <template>, or a declarative root the exporter didn't make
+      if (!t.content || t.namespaceURI !== 'http://www.w3.org/1999/xhtml' || !rootMark || t.getAttribute('data-pp-root') !== rootMark) { t.remove(); removed++; continue; }
+      removed += sanitizeTree(t.content, { keepIds, csp: null, rootMark });
     }
     return removed;
   }
 
   const RESOURCE_ATTRS = new Set(['src', 'srcset', 'poster', 'background', 'data', 'lowsrc', 'dynsrc', 'href', 'xlink:href', 'codebase', 'manifest', 'icon', 'archive']);
   const NAVIGATING = /^(a|area)$/;
-  // srcset candidate URLs per the HTML spec (data: URLs contain commas, so don't split on ",").
-  function srcsetUrls(v) {
-    const out = [];
-    let i = 0;
-    while (i < v.length) {
-      while (i < v.length && /[\s,]/.test(v[i])) i++;
-      if (i >= v.length) break;
-      let j = i;
-      while (j < v.length && !/\s/.test(v[j])) j++;
-      let url = v.slice(i, j);
-      const trailing = /,+$/.test(url);
-      url = url.replace(/,+$/, '');
-      out.push(url);
-      i = j;
-      if (!trailing) { let depth = 0; while (i < v.length && !(v[i] === ',' && depth === 0)) { if (v[i] === '(') depth++; if (v[i] === ')' && depth > 0) depth--; i++; } }
-    }
-    return out;
-  }
-  // An escape in CSS only ever produces part of a name, never syntax: `\75rl(` is the function
-  // url(, but `\(` is a literal paren inside an identifier. So decode name characters and turn
-  // anything else into "_". Tailwind's `.bg-\[url\(\'/x.svg\'\)\]` then reads as a name, not a load,
-  // while `\75rl(…)` and `@\69mport` still decode to what the browser will act on.
-  function decodeCssEscapes(t) {
-    const nameChar = (ch) => /[A-Za-z0-9_-]/.test(ch) || ch.codePointAt(0) >= 0x80;
-    return String(t).replace(/\\([0-9a-fA-F]{1,6})[ \t\n\r\f]?|\\([^\n\r\f0-9a-fA-F])/g, (m, hex, ch) => {
-      if (hex) { const cp = parseInt(hex, 16); ch = cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) ? String.fromCodePoint(cp) : '\ufffd'; }
-      return nameChar(ch) ? ch : '_';
-    });
-  }
-  // Drop comments and @namespace statements (neither loads anything), but only outside strings:
-  // `content:"/*"` … `"*/"` must not swallow the rules in between.
-  function skipString(t, i) {
-    const q = t[i];
-    let j = i + 1;
-    while (j < t.length && t[j] !== q && t[j] !== '\n') j += t[j] === '\\' ? 2 : 1;
-    return j + 1;
-  }
-  function stripCssNonLoads(t) {
-    let out = '', i = 0;
-    while (i < t.length) {
-      const c = t[i];
-      if (c === '"' || c === "'") {
-        const j = skipString(t, i);
-        out += t.slice(i, j); i = j;
-      } else if (c === '/' && t[i + 1] === '*') {
-        const e = t.indexOf('*/', i + 2); i = e < 0 ? t.length : e + 2;
-      } else if (c === '@' && /^@namespace\b/i.test(t.slice(i, i + 11))) {
-        let j = i;
-        while (j < t.length && t[j] !== ';') j = (t[j] === '"' || t[j] === "'") ? skipString(t, j) : j + 1;
-        i = j + 1;
-      } else { out += c; i++; }
-    }
-    return out;
-  }
-  function hasRemoteCss(t) {
-    if (!t) return false;
-    t = stripCssNonLoads(String(t));
+  // The only srcset the exporter writes: one data: candidate with a density. Anything else goes,
+  // so no srcset parser has to agree with the browser's.
+  const OUR_SRCSET = /^data:\S+\s+\d+(\.\d+)?x$/;
+
+  // Does this CSS load anything that isn't data:/#fragment? A small CSS tokenizer, not a regex, and
+  // deliberately over-approximate: strings end where CSS ends them (quote, newline, \f, EOF),
+  // escapes are decoded the way the browser decodes them (so `\75rl(` is url( but Tailwind's
+  // `.bg-\[url\(…\)\]` is one identifier), @namespace is skipped only at the top level, every string
+  // inside url()/image-set()/src()/image()/cross-fade() counts as a URL, and so does any var()/env()/
+  // attr() there (a custom property can hold a URL string). Whatever the rewriter misses, this drops.
+  const LOAD_FNS = new Set(['url', 'image-set', '-webkit-image-set', 'src', 'image', 'cross-fade', '-webkit-cross-fade']);
+  const SUBST_FNS = new Set(['var', 'env', 'attr']);
+  function cssLoadsRemote(raw) {
+    const t = String(raw).replace(/\r\n?|\f/g, '\n').replace(/\0/g, '\ufffd');
     if (/@import/i.test(t)) return true;
+    const n = t.length;
+    const isNameStart = (c) => c !== undefined && (/[A-Za-z_]/.test(c) || c.charCodeAt(0) >= 0x80);
+    const isName = (c) => c !== undefined && (/[A-Za-z0-9_-]/.test(c) || c.charCodeAt(0) >= 0x80);
+    let i = 0;
+    const escape = () => { // t[i] === '\\'
+      i++;
+      const h = /^[0-9a-fA-F]{1,6}/.exec(t.slice(i, i + 6));
+      if (h) { i += h[0].length; if (/[ \t\n]/.test(t[i] || '')) i++; const cp = parseInt(h[0], 16); return cp > 0 && cp <= 0x10ffff && !(cp >= 0xd800 && cp <= 0xdfff) ? String.fromCodePoint(cp) : '\ufffd'; }
+      return i < n ? t[i++] : '';
+    };
+    const validEsc = (k) => t[k] === '\\' && k + 1 < n && t[k + 1] !== '\n';
+    const ident = () => { let s = ''; while (i < n) { if (isName(t[i])) s += t[i++]; else if (validEsc(i)) s += escape(); else break; } return s; };
+    const string = () => { // \ + newline continues a string; a bare newline ends it
+      const q = t[i++]; let s = '';
+      while (i < n && t[i] !== q && t[i] !== '\n') { if (t[i] === '\\' && t[i + 1] === '\n') i += 2; else s += t[i] === '\\' ? escape() : t[i++]; }
+      if (t[i] === q) i++;
+      return s;
+    };
     const urls = [];
-    t.replace(CSS_URL_RE, (a, dq, sq, bare) => { urls.push(urlOf(dq, sq, bare)); return a; });
-    t.replace(/image-set\(([^;{}]*)\)/gi, (a, inner) => { inner.replace(/(['"])([^'"]+)\1/g, (b, q, u) => { urls.push(u); return b; }); return a; });
+    const stack = []; // open functions / parens
+    let braces = 0;
+    const inLoad = () => stack.some((f) => LOAD_FNS.has(f));
+    while (i < n) {
+      const c = t[i];
+      if (c === '/' && t[i + 1] === '*') { const e = t.indexOf('*/', i + 2); i = e < 0 ? n : e + 2; continue; }
+      if (c === '"' || c === "'") { const s = string(); if (inLoad()) urls.push(s); continue; }
+      if (c === '@') {
+        i++;
+        const name = ident().toLowerCase();
+        if (name === 'import') return true;
+        if (name === 'namespace' && braces === 0 && !stack.length) { // top-level statement: its URL isn't a load
+          while (i < n && t[i] !== ';' && t[i] !== '{') { if (t[i] === '"' || t[i] === "'") string(); else if (t[i] === '\\') escape(); else i++; }
+          i++;
+        }
+        continue;
+      }
+      if (isNameStart(c) || validEsc(i) || (c === '-' && (isNameStart(t[i + 1]) || t[i + 1] === '-' || validEsc(i + 1)))) {
+        const name = ident().toLowerCase();
+        if (t[i] !== '(') continue;
+        i++;
+        if (name === 'url') {
+          while (/[ \t\n]/.test(t[i] || '')) i++;
+          if (t[i] !== '"' && t[i] !== "'") { // unquoted url(…): everything up to ) or EOF
+            let s = '';
+            while (i < n && t[i] !== ')') s += t[i] === '\\' ? escape() : t[i++];
+            i++;
+            urls.push(s);
+            continue;
+          }
+        }
+        if (SUBST_FNS.has(name) && inLoad()) return true;
+        stack.push(name);
+        continue;
+      }
+      if (c === '(') stack.push('');
+      else if (c === ')') stack.pop();
+      else if (c === '{') braces++;
+      else if (c === '}') braces = Math.max(0, braces - 1);
+      else if (c === '\\') { escape(); continue; }
+      i++;
+    }
     return urls.some((u) => u.trim() && !isData(u) && !isFragment(u));
   }
+  const hasRemoteCss = (t) => !!t && cssLoadsRemote(t);
 
   // The parser puts anything outside <head>/<body> into <body> (a node before <head> drags the
   // head's metas, incl. our CSP, into body where Chrome ignores them). Do it ourselves, first.
@@ -390,73 +413,94 @@
   NS.buildSnapshot = async function buildSnapshot({ comments, resolveAnchorEl, hostIds, uiCss, viewerSrc, pageUrl, sha256, wasPassword }) {
     const doc = document;
     const fetchAsset = makeFetcher();
-    const marks = [];
-    const mark = (el, k, v) => { el.setAttribute(k, v); marks.push([el, k]); };
-
     // Open shadow roots, pre-order (a host comes before hosts inside its root). Closed roots are
     // left alone: they are how other extensions (password managers among them) keep their UI
     // private. Only elements that can carry an author root count.
     const SHADOW_HOST = /^(article|aside|blockquote|body|div|footer|h[1-6]|header|main|nav|p|section|span)$/;
-    const rootOf = (el) => el.shadowRoot;
-    // Marker names the page can't predict, so it can't plant a fake host or shadow box.
-    const nonce = Math.random().toString(36).slice(2, 10);
-    const HOST_MARK = 'data-pp-host-' + nonce, BOX = 'pp-shadow-' + nonce;
     const hosts = [];
     const findHosts = (scope) => {
       for (const el of scope.querySelectorAll('*')) {
         if (hostIds.includes(el.id) || !(el.localName.includes('-') || SHADOW_HOST.test(el.localName))) continue;
-        const r = rootOf(el);
+        const r = el.shadowRoot; // open roots only
         if (r) { hosts.push({ el, root: r }); findHosts(r); }
       }
     };
     findHosts(doc);
     const scopes = [doc, ...hosts.map((h) => h.root)];
     const qsaDeep = (sel) => { try { return scopes.flatMap((sc) => [...sc.querySelectorAll(sel)]); } catch { return []; } };
-
-    // 1. Tag originals so we can find their twins in the clone.
-    comments.forEach((c) => {
-      const el = resolveAnchorEl(c.anchor);
-      if (el) mark(el, 'data-pp-anchor', ((el.getAttribute('data-pp-anchor') || '') + ' ' + c.id).trim());
-    });
     const sheets = [...doc.styleSheets, ...hosts.flatMap((h) => [...h.root.styleSheets])];
-    sheets.forEach((s, i) => { if (s.ownerNode && s.ownerNode.nodeType === 1) mark(s.ownerNode, 'data-pp-sheet', i); });
     const imgs = qsaDeep('img, input[type="image" i]');
-    imgs.forEach((img, i) => mark(img, 'data-pp-img', i));
     const canv = qsaDeep('canvas');
-    canv.forEach((c, i) => mark(c, 'data-pp-canvas', i));
     const fields = qsaDeep('input, textarea, select');
-    fields.forEach((f, i) => mark(f, 'data-pp-field', i));
     const frames = qsaDeep('iframe, frame, object, embed');
-    frames.forEach((f, i) => mark(f, 'data-pp-frame', i));
-    hosts.forEach((h, i) => mark(h.el, HOST_MARK, i));
     // Top-layer state is lost in a static copy: remember open popovers and modal dialogs.
-    qsaDeep(':popover-open').forEach((el) => mark(el, 'data-pp-popover', ''));
-    qsaDeep('dialog:modal').forEach((el) => mark(el, 'data-pp-modal', ''));
+    const popovers = qsaDeep(':popover-open'), modals = qsaDeep('dialog:modal');
+    const anchors = comments.map((c) => [resolveAnchorEl(c.anchor), c.id]);
 
-    // 2. Inert clone: no custom-element upgrades, no resource loads, no page code.
-    const inert = doc.implementation.createHTMLDocument('');
-    let clone;
-    try {
-      clone = inert.importNode(doc.documentElement, true);
-      // Each shadow root's children go into a stand-in element inside its host, so every pass
-      // below (secrets, images, styles, frames) reaches them. They become
-      // <template shadowrootmode> at the end.
-      hosts.forEach((h, i) => {
-        const twin = clone.querySelector(`[${HOST_MARK}="${i}"]`);
-        if (!twin) return;
-        twin.removeAttribute(HOST_MARK);
-        const box = inert.createElement(BOX);
-        box.setAttribute('data-mode', h.root.mode === 'closed' ? 'closed' : 'open');
-        box.setAttribute('data-host', String(i));
-        for (const n of h.root.childNodes) box.appendChild(inert.importNode(n, true));
-        twin.prepend(box);
-      });
-    } finally { marks.forEach(([el, k]) => el.removeAttribute(k)); }
+    // 1. Inert clone: no custom-element upgrades, no resource loads, no page code. The live page is
+    //    never written to (a custom element can watch attributes being set and react synchronously),
+    //    so originals are paired with their copies by walking both trees in the same order.
+    let inert = doc.implementation.createHTMLDocument('');
+    const twinOf = new Map();
+    const pair = (orig, copy) => {
+      const wa = doc.createTreeWalker(orig, NodeFilter.SHOW_ELEMENT), wb = inert.createTreeWalker(copy, NodeFilter.SHOW_ELEMENT);
+      for (let a = orig, b = copy; a && b; a = wa.nextNode(), b = wb.nextNode()) twinOf.set(a, b);
+    };
+    const nonce = [...crypto.getRandomValues(new Uint8Array(12))].map((x) => x.toString(16).padStart(2, '0')).join('');
+    const BOX = 'pp-shadow-' + nonce;
+    let clone = inert.importNode(doc.documentElement, true);
+    pair(doc.documentElement, clone);
+    // Each shadow root's children go into a stand-in element inside its host, so every pass below
+    // (secrets, images, styles, frames) reaches them. They become <template shadowrootmode> at the end.
+    hosts.forEach((h, i) => {
+      const twin = twinOf.get(h.el);
+      if (!twin) return;
+      const box = inert.createElement(BOX);
+      box.setAttribute('data-host', String(i));
+      for (const n of h.root.childNodes) { const c = inert.importNode(n, true); box.appendChild(c); if (n.nodeType === 1) pair(n, c); }
+      twin.prepend(box);
+    });
     inert.replaceChild(clone, inert.documentElement);
+    // Marks live on the copy only, under names the page can't know. Page-placed data-pp-* attributes
+    // go first: the viewer reads data-pp-anchor and data-pp-popover.
+    for (const el of clone.querySelectorAll('*')) for (const at of [...el.attributes]) if (/^data-pp-/i.test(at.name)) el.removeAttribute(at.name);
+    const M = Object.fromEntries(['sheet', 'img', 'canvas', 'field', 'frame', 'modal'].map((k) => [k, `data-pp-${k}-${nonce}`]));
+    const markAll = (list, k) => list.forEach((o, i) => { const c = o && twinOf.get(o); if (c) c.setAttribute(M[k], i); });
+    markAll(sheets.map((s) => s.ownerNode), 'sheet');
+    markAll(imgs, 'img'); markAll(canv, 'canvas'); markAll(fields, 'field'); markAll(frames, 'frame'); markAll(modals, 'modal');
+    popovers.forEach((o) => twinOf.get(o)?.setAttribute('data-pp-popover', ''));
+    for (const [el, id] of anchors) {
+      const c = el && twinOf.get(el);
+      if (c) c.setAttribute('data-pp-anchor', ((c.getAttribute('data-pp-anchor') || '') + ' ' + id).trim());
+    }
+    // Elements the HTML parser can't produce (createElementNS(html, 'INPUT') and the like) would turn
+    // into real ones in the recipient's browser while skipping every selector below.
+    const dropNode = (n) => n.parentNode && n.parentNode.removeChild(n);
+    [...clone.querySelectorAll('*')].filter((el) => el.namespaceURI === 'http://www.w3.org/1999/xhtml' && el.localName !== el.localName.toLowerCase()).forEach(dropNode);
+    // <plaintext> would swallow everything after it on re-parse.
+    [...clone.querySelectorAll('plaintext')].forEach(dropNode);
+    // Re-parse now, so every pass below sees exactly the elements the recipient's parser will build
+    // (foreign-namespace oddities, </style> breakouts). Our marks are attributes, so they survive.
+    protectLeadingNewlines(inert);
+    const work = new DOMParser().parseFromString(doctypeFor(doc) + clone.outerHTML, 'text/html');
+    clone = work.documentElement;
+    inert = work;
     const $$ = (sel) => [...clone.querySelectorAll(sel)];
     // Any <template> still in the tree was inert on the page (a parsed declarative root would
     // already be a shadow root): it rendered nothing, and its content skips every pass below.
-    $$('template').forEach((t) => t.remove());
+    $$('template').forEach(dropNode);
+    // Whatever the re-parse created that we never marked is untrusted: no values, no image URLs.
+    const scrubField = (f) => {
+      f.removeAttribute('value');
+      if (f.localName === 'textarea') f.textContent = '';
+      f.querySelectorAll('option').forEach((o) => o.removeAttribute('selected'));
+    };
+    $$(`input:not([${M.field}]), textarea:not([${M.field}]), select:not([${M.field}])`).forEach(scrubField);
+    $$(`img:not([${M.img}]), input[type="image" i]:not([${M.img}])`).forEach((im) => { ['srcset', 'sizes'].forEach((k) => im.removeAttribute(k)); if (im.hasAttribute('src')) im.setAttribute('src', TRANSPARENT); });
+    // Shadow content can't say which fields are secret (that's on the host), so nothing typed there
+    // is exported: editable regions and <output> lose their text, custom-element hosts their value.
+    $$(`${BOX} [contenteditable]:not([contenteditable="false" i]), ${BOX} output`).forEach((n) => { n.textContent = ''; });
+    $$('*').forEach((el) => { if (el.localName.includes('-') && el.localName !== BOX) el.removeAttribute('value'); });
 
     for (const id of hostIds) clone.querySelector('#' + CSS.escape(id))?.remove();
     $$('meta[charset], meta[name*="csrf" i], meta[name*="token" i], meta[name*="nonce" i]').forEach((n) => n.remove());
@@ -473,10 +517,10 @@
     $$('form[action]').forEach((f) => { const h = abs(f.getAttribute('action'), doc.baseURI); if (h) f.setAttribute('action', h); });
 
     // 3. Form state — never secrets.
-    $$('[data-pp-field]').forEach((f) => {
-      const o = fields[+f.getAttribute('data-pp-field')];
-      f.removeAttribute('data-pp-field');
-      if (!o) return;
+    $$(`[${M.field}]`).forEach((f) => {
+      const o = fields[+f.getAttribute(M.field)];
+      f.removeAttribute(M.field);
+      if (!o) { scrubField(f); return; }
       const type = (o.type || '').toLowerCase();
       const secret = type === 'password' || type === 'hidden' || type === 'file'
         || SECRET_AUTOCOMPLETE.test(o.getAttribute('autocomplete') || '')
@@ -485,7 +529,7 @@
       // Inside a shadow root the field's name/autocomplete usually live on the host, and the
       // show-password tracker can't see in, so typed text is never exported from there.
       const inShadow = o.getRootNode() !== doc;
-      if (secret || (inShadow && !/^(checkbox|radio)$/.test(type) && o.tagName !== 'SELECT')) { f.removeAttribute('value'); if (o.tagName === 'TEXTAREA') f.textContent = ''; return; }
+      if (secret || (inShadow && !/^(checkbox|radio)$/.test(type))) { scrubField(f); return; }
       if (o.tagName === 'TEXTAREA') f.textContent = o.value;
       else if (o.tagName === 'SELECT') [...f.options].forEach((opt, i) => opt.toggleAttribute('selected', !!(o.options[i] && o.options[i].selected)));
       else if (type === 'checkbox' || type === 'radio') f.toggleAttribute('checked', o.checked);
@@ -493,9 +537,9 @@
     });
 
     // 4. Canvases → images.
-    $$('[data-pp-canvas]').forEach((c) => {
-      const o = canv[+c.getAttribute('data-pp-canvas')];
-      c.removeAttribute('data-pp-canvas');
+    $$(`[${M.canvas}]`).forEach((c) => {
+      const o = canv[+c.getAttribute(M.canvas)];
+      c.removeAttribute(M.canvas);
       try {
         const img = inert.createElement('img');
         img.setAttribute('src', o.toDataURL());
@@ -529,9 +573,9 @@
         return cv.toDataURL();
       } catch { return null; }
     };
-    $$('[data-pp-img]').forEach((img) => {
-      const o = imgs[+img.getAttribute('data-pp-img')];
-      img.removeAttribute('data-pp-img');
+    $$(`[${M.img}]`).forEach((img) => {
+      const o = imgs[+img.getAttribute(M.img)];
+      img.removeAttribute(M.img);
       if (!o) return;
       const hadSrcset = o.hasAttribute('srcset') || !!o.closest('picture');
       img.removeAttribute('srcset'); img.removeAttribute('sizes'); img.removeAttribute('loading');
@@ -570,7 +614,7 @@
     // Embeds can't be captured, so each becomes a box of its live size naming the host only (a
     // full URL can carry tokens). Hidden and 0×0 ones (trackers, payment and captcha frames) go.
     $$('iframe, frame, object, embed').forEach((f) => {
-      const o = frames[+f.getAttribute('data-pp-frame')];
+      const o = frames[+f.getAttribute(M.frame)];
       const cs = o && getComputedStyle(o);
       if (!o || cs.display === 'none' || !o.offsetWidth || !o.offsetHeight) { f.remove(); return; }
       let where = '';
@@ -582,8 +626,8 @@
       f.replaceWith(ph);
     });
     // Modal dialogs: keep them open, centred and above the page, without making the viewer inert.
-    $$('[data-pp-modal]').forEach((d) => {
-      d.removeAttribute('data-pp-modal');
+    $$(`[${M.modal}]`).forEach((d) => {
+      d.removeAttribute(M.modal);
       d.setAttribute('open', '');
       d.setAttribute('style', `${d.getAttribute('style') || ''};position:fixed;inset:0;margin:auto;max-width:calc(100% - 6px - 2em);max-height:calc(100% - 6px - 2em);overflow:auto;z-index:2147483646`);
     });
@@ -651,11 +695,12 @@
     // A sheet that would still load something remote is emptied here (the sanitizer would drop
     // it anyway) and counted, so the user hears about it.
     let lostSheets = 0;
-    const safeCss = (css) => { if (hasRemoteCss(css) || hasRemoteCss(decodeCssEscapes(css))) { lostSheets++; return ''; } return css; };
+    const safeCss = (css) => { if (hasRemoteCss(css)) { lostSheets++; return ''; } return css; };
     await Promise.all(jobs);
-    $$('style:not([data-pp-sheet])').forEach((n) => n.remove()); // no sheet = not CSS we can vouch for
-    $$('[data-pp-sheet]').forEach((n) => {
-      const i = +n.getAttribute('data-pp-sheet');
+    $$(`style:not([${M.sheet}])`).forEach(dropNode); // no sheet = not CSS we can vouch for
+    $$(`[${M.sheet}]`).forEach((n) => {
+      const i = +n.getAttribute(M.sheet);
+      if (!sheets[i]) { dropNode(n); return; }
       const svg = n.namespaceURI === 'http://www.w3.org/2000/svg';
       const st = svg ? inert.createElementNS(n.namespaceURI, 'style') : inert.createElement('style');
       const media = sheets[i].media && sheets[i].media.mediaText;
@@ -674,6 +719,8 @@
       st.textContent = cssForStyle(safeCss(adoptedCss.join('\n')), false);
       body.appendChild(st);
     }
+    // Made only now, long after the page last ran, so nothing on the page can have copied it.
+    const rootMark = [...crypto.getRandomValues(new Uint8Array(12))].map((x) => x.toString(16).padStart(2, '0')).join('');
     // Shadow roots: adopted sheets cascade last inside their root; then each stand-in becomes a
     // declarative shadow root, innermost first so nested roots travel inside their parent's.
     for (const box of $$(BOX)) {
@@ -682,7 +729,8 @@
     }
     for (const box of $$(BOX).reverse()) {
       const t = inert.createElement('template');
-      t.setAttribute('shadowrootmode', box.getAttribute('data-mode') === 'closed' ? 'closed' : 'open');
+      t.setAttribute('shadowrootmode', 'open');
+      t.setAttribute('data-pp-root', rootMark); // the sanitizer keeps no declarative root without it
       while (box.firstChild) t.content.appendChild(box.firstChild);
       box.replaceWith(t);
     }
@@ -718,7 +766,7 @@
 
     // 8. Sanitize what the recipient's parser will actually build.
     const doctype = doctypeFor(doc);
-    const opts = { keepIds: hostIds, csp };
+    const opts = { keepIds: hostIds, csp, rootMark };
     let html = sanitizeToSafeHtml(inert, doctype, opts);
 
     // 9. Insert the viewer textually, then prove the result: exactly one script (ours) and

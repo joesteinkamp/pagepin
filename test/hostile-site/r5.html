@@ -1,0 +1,86 @@
+<!doctype html><html><head><title>round 5</title>
+<link rel="stylesheet" href="http://localhost:18812/r5x.css">
+<style>body { font: 16px system-ui; margin: 0; padding: 20px; }</style>
+</head><body>
+<h1 id="h">Round 5</h1>
+<!-- F1: uppercase HTML-namespace elements, placed by script below -->
+<div id="uphost"></div>
+<!-- F2: a custom element that observes PagePin's mark names -->
+<div id="hijack"></div>
+<div id="realhost"></div>
+<x-spy popover id="spy">spy</x-spy>
+<!-- F3: CSS the old regexes misread -->
+<div id="csshost"></div>
+<div id="inl" style='--x:none; background-image: var(--x), image-set("http://localhost:18812/r5-leak-inl?a=;" 1x)'>inl</div>
+<!-- F5: typed text inside shadow roots and reflected secrets -->
+<my-editor id="ed" name="api_key"></my-editor>
+<my-select id="ms" name="exp_month" autocomplete="cc-exp-month"></my-select>
+<my-password-input id="mpi" name="password" autocomplete="current-password" value="r5-reflected-secret"></my-password-input>
+<div id="outhost"></div>
+<select name="pin" id="pinsel"><option value="r5pin0">0</option><option value="r5pin1" selected>1</option></select>
+<script>
+const HTML = 'http://www.w3.org/1999/xhtml';
+// F1
+const tpl = document.createElementNS(HTML, 'TEMPLATE');
+tpl.setAttribute('shadowrootmode', 'closed');
+const meta = document.createElementNS(HTML, 'META'); meta.setAttribute('name', 'csrf-token'); meta.setAttribute('content', 'r5-csrf-secret');
+const pw = document.createElementNS(HTML, 'INPUT'); pw.setAttribute('type', 'password'); pw.setAttribute('value', 'r5pass1');
+const st = document.createElementNS(HTML, 'STYLE'); st.textContent = ':host{background-image:url("http://localhost:18812/r5-leak-a\\\nb")}';
+const img = document.createElementNS(HTML, 'IMG'); img.setAttribute('srcset', 'data:,x (() , http://localhost:18812/r5-leak-img1 1x');
+tpl.append(meta, pw, st, img);
+document.getElementById('uphost').appendChild(tpl);
+const pw2 = document.createElementNS(HTML, 'INPUT'); pw2.setAttribute('type', 'password'); pw2.setAttribute('value', 'r5pass2');
+const img2 = document.createElementNS(HTML, 'IMG'); img2.setAttribute('srcset', 'data:,x (, http://localhost:18812/r5-leak-img2 2x');
+const st2 = document.createElementNS(HTML, 'STYLE'); st2.textContent = '#h{--u:"http://localhost:18812/r5-leak-var"; background-image:image-set(var(--u) 1x)}';
+document.getElementById('uphost').append(pw2, img2, st2);
+const SVG = 'http://www.w3.org/2000/svg';
+const stpl = document.createElementNS(SVG, 'template'); stpl.setAttribute('shadowrootmode', 'open');
+const sp = document.createElementNS(HTML, 'p'); sp.textContent = 'r5-svg-template'; stpl.appendChild(sp);
+document.getElementById('uphost').appendChild(stpl);
+const sst = document.createElementNS(SVG, 'style'); sst.textContent = '#h{background-image:image-set("http://localhost:18812/r5-leak-svgstyle" 1x)}';
+document.head.appendChild(sst);
+const sST = document.createElementNS(SVG, 'STYLE'); sST.textContent = '#h{outline-color:red;background-image:image-set("http://localhost:18812/r5-leak-svgup?;" 1x)}';
+const svgel = document.createElementNS(SVG, 'svg'); svgel.appendChild(sST); document.body.appendChild(svgel);
+const fimg = document.createElementNS(SVG, 'img'); fimg.setAttribute('srcset', 'data:,x (() , http://localhost:18812/r5-leak-img4 1x');
+svgel.appendChild(fimg);
+// a page-placed anchor/popover marker must not move a pin or open anything
+const fakeA = document.createElement('div'); fakeA.setAttribute('data-pp-anchor', 'aaa'); fakeA.setAttribute('data-pp-popover', ''); fakeA.id = 'fakeanchor'; fakeA.textContent = 'fake';
+document.body.prepend(fakeA);
+// F2
+const rs = document.getElementById('realhost').attachShadow({ mode: 'open' });
+rs.innerHTML = '<span>real shadow content</span>';
+window.__spyFired = 0;
+customElements.define('x-spy', class extends HTMLElement {
+  static observedAttributes = ['data-pp-popover', 'data-pp-anchor', 'data-pp-modal', 'data-pp-field', 'data-pp-img', 'data-pp-sheet', 'data-pp-frame', 'data-pp-canvas'];
+  attributeChangedCallback(name, o, n) {
+    if (n === null) return;
+    window.__spyFired++;
+    const a = [...document.getElementById('realhost').attributes].find((x) => x.name.startsWith('data-pp-host'));
+    if (!a) return;
+    const nonce = a.name.slice('data-pp-host-'.length);
+    const fake = document.createElement('pp-shadow-' + nonce);
+    fake.setAttribute('data-mode', 'closed'); fake.setAttribute('data-host', '0');
+    fake.innerHTML = '<p>r5-forged-closed</p><img srcset="data:,x (() , http://localhost:18812/r5-leak-img3 1x">';
+    const t = document.getElementById('hijack'); t.prepend(fake); t.setAttribute(a.name, '0');
+  }
+});
+document.getElementById('spy').showPopover();
+// F3: image-set strings with quotes/semicolons, @namespace inside @supports
+const cs = document.getElementById('csshost').attachShadow({ mode: 'open' });
+const sh = new CSSStyleSheet();
+sh.replaceSync(`:host{--bg1:image-set("http://localhost:18812/r5-leak-q1?a='" 1x);--bg2:image-set("http://localhost:18812/r5-leak-q2?a=;" 1x);background-image:var(--bg1),var(--bg2)}
+@supports (--x: @namespace) { :host { --bg: image-set(url("data:,") 1x, "http://localhost:18812/r5-leak-ns" 2x); } }`);
+cs.adoptedStyleSheets = [sh];
+cs.innerHTML = '<span>css host</span>';
+// F5
+customElements.define('my-editor', class extends HTMLElement {
+  constructor() { super(); const r = this.attachShadow({ mode: 'open' }); r.innerHTML = '<div contenteditable="true" role="textbox"></div>'; r.querySelector('div').textContent = 'r5-typed-editor'; }
+});
+customElements.define('my-select', class extends HTMLElement {
+  constructor() { super(); const r = this.attachShadow({ mode: 'open' }); r.innerHTML = '<select><option value="r5sel01">01</option><option value="r5sel09">09</option></select>'; r.querySelector('select').value = 'r5sel09'; }
+});
+customElements.define('my-password-input', class extends HTMLElement {
+  constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<input type="password">'; }
+});
+document.getElementById('outhost').attachShadow({ mode: 'open' }).innerHTML = '<output name="totp_token">r5-output-849201</output>';
+</script></body></html>

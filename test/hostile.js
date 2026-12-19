@@ -41,6 +41,8 @@ function serveB() {
     if (u === '/secret.png') return send('application/json', (req.headers.cookie || '').includes('sess=abc') ? 'SECRET-ACCOUNT-DATA-42' : 'NO-COOKIE');
     if (u === '/evil.css') return send('text/css', '.a::after{content:"</style><img src=x onerror=window.__p1=1>"}');
     if (u === '/xo.css') return send('text/css', '@import url("layer2.css") layer(base);\n.isx{background-image:image-set("http://localhost:18812/is.png" 1x)}\n@namespace foo url(http://localhost:18812/ns);');
+    // CSS the old regexes misread: \f ends a string, \+newline continues one, EOF closes url(
+    if (u === '/r5x.css') return send('text/css', '.a{a:"\f } .x { b: "/*"; }\n#h{background-image:url(/*c*/"http://localhost:18812/r5-leak-ff")}\n.c{c:"*/"}\n#h{border-image:url("http://localhost:18812/r5-leak-\\\nnl")}\n#h{list-style-image:url("http://localhost:18812/r5-leak-eof');
     if (u === '/layer2.css') return send('text/css', '.lay3{padding:13px}');
     if (u === '/sprite.svg') return send('image/svg+xml', fs.readFileSync(path.join(SITE, 'sprite.svg')));
     // Beacons: refuse the extension's fetch (Sec-Fetch-Dest: empty), serve real page loads.
@@ -593,6 +595,39 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
       await v.locator('.pin').first().click({ timeout: 3000 }).catch(() => {});
       check('R4-7c modal dialog keeps its centred, fixed place and pins stay clickable', d.h > 0 && d.pos === 'fixed' && d.mid && await v.locator('.pop').count() === 1, JSON.stringify(d));
       await v.close(); await p.close();
+    }
+    // ---- Round 5 (security refuter round 2) ----
+    {
+      const p = await open(A + '/r5.html', seedComment('#spy'));
+      const file = await exportAndCollect(sw, p, OUT, 12000);
+      const tt = await toastText(p);
+      check('R5 export succeeds', !!file, JSON.stringify(tt));
+      check('R5-2 no page code observes PagePin marking the page', (await p.evaluate(() => window.__spyFired)) === 0);
+      if (file) {
+        const html = fs.readFileSync(file, 'utf8');
+        const leaks = html.match(/r5-leak[-\w\\]*/g) || [];
+        check('R5-1/3/4 no remote URL survives (uppercase elements, image-set strings, @namespace, \\f, \\+newline, EOF url, srcset)', leaks.length === 0, [...new Set(leaks)].join(' '));
+        check('R5-1 uppercase INPUT/META secrets are not exported', !/r5pass1|r5pass2|r5-csrf-secret/.test(html));
+        check('R5-1/2 no closed or forged shadow root in the export', !/shadowrootmode="closed"/i.test(html) && !html.includes('r5-forged-closed'));
+        check('R5-5 no typed text from shadow contenteditable or output', !/r5-typed-editor|r5-output-849201/.test(html));
+        check('R5-5 no reflected secret value on a custom-element host', !html.includes('r5-reflected-secret'));
+        check('R5-5 no selection exported from a shadow select or a secret select', !/<option[^>]*value="r5sel09"[^>]*selected|<option[^>]*selected[^>]*value="r5sel09"|<option[^>]*value="r5pin1"[^>]*selected|<option[^>]*selected[^>]*value="r5pin1"/.test(html));
+        check('R5 real shadow content still captured', html.includes('real shadow content') && html.includes('css host'));
+        check('R5-2 a page-placed data-pp-anchor is not trusted', !/id="fakeanchor"[^>]*data-pp-anchor|data-pp-anchor[^>]*id="fakeanchor"/.test(html));
+        check('R5 exactly one script (the viewer)', (html.match(/<script/gi) || []).length === 1);
+        const { v, reqs } = await offline(file);
+        const ok = await v.evaluate(() => { const r = document.getElementById('realhost'); return !!(r && r.shadowRoot && r.shadowRoot.textContent.includes('real shadow content')); });
+        check('R5 real shadow root renders in the export', ok);
+        check('R5 zero requests offline', reqs.length === 0, reqs.join(', '));
+        await v.close();
+      }
+      await p.close();
+    }
+    {
+      const p = await open(A + '/r5marks.html', []);
+      const file = await exportAndCollect(sw, p, OUT, 12000);
+      check('R5-6 page-placed data-pp-* markers do not crash the export', !!file, JSON.stringify(await toastText(p)));
+      await p.close();
     }
   } finally {
     await ctx.close();
