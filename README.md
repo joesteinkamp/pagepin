@@ -70,8 +70,15 @@ top of open modal dialogs.
 
 ### Known limits
 
-- Content inside other components' shadow DOM isn't captured
-- `<iframe>`/`<object>`/`<embed>` become labelled placeholders; `<audio>` is dropped
+- Shadow DOM (open and closed, nested) is exported as declarative shadow DOM with its styles,
+  but the components' code doesn't run in the export: elements stay undefined custom elements,
+  so a site that hides `:not(:defined)` elements will hide them there too
+- `<iframe>`/`<object>`/`<embed>` become placeholders of their on-screen size naming only the
+  host (hidden and 0×0 ones are dropped); `<audio>` is dropped
+- Open modal dialogs and `popover="manual"` popovers are captured open. An auto popover (most
+  menus) closes as soon as you click PagePin's UI, so it is captured closed
+- The "couldn't be saved" count includes stylesheets that failed to load on the page itself,
+  since those can't be told apart from cross-origin sheets the exporter isn't allowed to read
 - Same-origin assets are fetched with your session (the page could read them anyway);
   cross-origin assets are fetched without cookies or referer. A cross-origin image that needs
   either and can't be read back from the page becomes a blank box of the same size
