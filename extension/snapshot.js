@@ -25,6 +25,15 @@
   const abs = (u, base) => { try { return new URL(u, base).href; } catch { return null; } };
   const isFragment = (u) => /^\s*#/.test(u);
   const isData = (u) => /^\s*data:/i.test(u);
+  const randId = (prefix) => prefix + [...crypto.getRandomValues(new Uint8Array(16))].map((x) => x.toString(16).padStart(2, '0')).join('');
+  // Escape sequences that could close an HTML comment (-->/--!>) or embed </script>, plus line
+  // separators. Never escape single '-' so negative JSON numbers stay valid.
+  const commentJsonSafe = (v) => JSON.stringify(v)
+    .replace(/</g, '\\u003c')
+    .replace(/>/g, '\\u003e')
+    .replace(/--/g, '\\u002d\\u002d')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
 
   function protocolOf(v) {
     // Mirror the URL parser: strip leading/trailing C0+space and all tab/newline before judging.
@@ -199,6 +208,7 @@
         || vals.some((v) => /url|image|\\/i.test(v) || hasRemoteCss(v))) kill(a);
     });
     for (const id of keepIds) doc.querySelectorAll('#' + CSS.escape(id)).forEach(kill);
+    doc.querySelectorAll('[data-pp-viewer-host]').forEach(kill);
     // Secrets, judged again on what the recipient's parser builds.
     doc.querySelectorAll('meta[name*="csrf" i], meta[name*="token" i], meta[name*="nonce" i]').forEach(kill);
     for (const f of doc.querySelectorAll('input[value]')) {
@@ -437,9 +447,10 @@
   }
 
   // ---------------- main ----------------
-  NS.buildSnapshot = async function buildSnapshot({ comments, resolveAnchorEl, hostIds, uiCss, viewerSrc, pageUrl, sha256, wasPassword }) {
+  NS.buildSnapshot = async function buildSnapshot({ comments, resolveAnchorEl, hostIds, uiCss, viewerSrc, pageUrl, sha256, wasPassword, sourceSnapshot = null, updatedBy = '', tombstones = {} }) {
     const doc = document;
-    const fetchAsset = makeFetcher();
+    const noopFetch = Object.assign(() => Promise.resolve(null), { failed: new Set() });
+    const fetchAsset = sourceSnapshot ? noopFetch : makeFetcher();
     // Open shadow roots, pre-order (a host comes before hosts inside its root). Closed roots are
     // left alone: they are how other extensions (password managers among them) keep their UI
     // private. Only elements that can carry an author root count.
@@ -447,7 +458,7 @@
     const hosts = [];
     const findHosts = (scope) => {
       for (const el of scope.querySelectorAll('*')) {
-        if (hostIds.includes(el.id) || !(el.localName.includes('-') || SHADOW_HOST.test(el.localName))) continue;
+        if (hostIds.includes(el.id) || el.hasAttribute('data-pp-viewer-host') || !(el.localName.includes('-') || SHADOW_HOST.test(el.localName))) continue;
         const r = el.shadowRoot; // open roots only
         if (r) { hosts.push({ el, root: r }); findHosts(r); }
       }
@@ -461,8 +472,11 @@
     const fields = qsaDeep('input, textarea, select');
     const frames = qsaDeep('iframe, frame, object, embed');
     // Top-layer state is lost in a static copy: remember open popovers and modal dialogs.
-    const popovers = qsaDeep(':popover-open'), modals = qsaDeep('dialog:modal');
-    const anchors = comments.map((c) => [resolveAnchorEl(c.anchor), c.id]);
+    const popovers = sourceSnapshot
+      ? qsaDeep(':popover-open, [data-pp-popover]').filter((el) => !hostIds.includes(el.id) && !el.hasAttribute('data-pp-viewer-host'))
+      : qsaDeep(':popover-open');
+    const modals = qsaDeep('dialog:modal');
+    const anchors = comments.map((c) => [resolveAnchorEl(c.anchor, c.id), c.id]);
     // Read before the first await, so the page can't swap them once it sees the export start.
     const docAdopted = [...(doc.adoptedStyleSheets || [])], rootAdopted = hosts.map((h) => [...(h.root.adoptedStyleSheets || [])]);
     const sheetMedia = sheets.map((s) => s.media && s.media.mediaText), pageTitle = doc.title;
@@ -558,6 +572,7 @@
     $$('*').forEach((el) => { if (el.localName.includes('-') && el.localName !== BOX) el.removeAttribute('value'); });
 
     for (const id of hostIds) $$('#' + CSS.escape(id)).forEach(dropNode);
+    $$('[data-pp-viewer-host]').forEach(dropNode);
     $$('meta[charset], meta[name*="csrf" i], meta[name*="token" i], meta[name*="nonce" i]').forEach((n) => n.remove());
     // <plaintext> would swallow everything after it on re-parse; page CSP metas would fight ours.
     $$('plaintext, meta[http-equiv]').forEach((n) => n.remove());
@@ -665,7 +680,7 @@
       const poster = v.getAttribute('poster');
       v.removeAttribute('src'); v.removeAttribute('autoplay');
       v.querySelectorAll('source, track').forEach((s) => s.remove());
-      if (poster) jobs.push(fetchAsset(abs(poster, doc.baseURI)).then((d) => (d ? v.setAttribute('poster', d) : v.removeAttribute('poster'))));
+      if (poster && !isData(poster)) jobs.push(fetchAsset(abs(poster, doc.baseURI)).then((d) => (d ? v.setAttribute('poster', d) : v.removeAttribute('poster'))));
     });
     // Embeds can't be captured, so each becomes a box of its live size naming the host only (a
     // full URL can carry tokens). Hidden and 0×0 ones (trackers, payment and captcha frames) go.
@@ -745,7 +760,9 @@
     });
     // All icons
     $$('link[rel*="icon" i]').forEach((l) => {
-      const h = abs(l.getAttribute('href') || '', doc.baseURI);
+      const raw = l.getAttribute('href') || '';
+      if (isData(raw)) return;
+      const h = abs(raw, doc.baseURI);
       jobs.push((h ? fetchAsset(h) : Promise.resolve(null)).then((d) => (d ? l.setAttribute('href', d) : l.remove())));
     });
 
@@ -813,18 +830,46 @@
 
     // 7. Our viewer script + a CSP that only allows that exact script and inline data. The CSP
     //    turns any future inlining miss into a broken asset instead of a request home.
+    const now = Date.now();
     const data = {
-      v: 1,
-      url: pageUrl,
-      title: pageTitle,
-      capturedAt: Date.now(),
-      viewport: { w: innerWidth, h: innerHeight },
-      dropped: fetchAsset.failed.size + lostSheets,
-      comments: comments.map((c) => ({ ...c, anchor: { rx: c.anchor.rx, ry: c.anchor.ry, x: c.anchor.x, y: c.anchor.y } })),
+      v: 2,
+      snapshotId: sourceSnapshot ? sourceSnapshot.snapshotId : randId('snap_'),
+      revision: sourceSnapshot ? sourceSnapshot.revision + 1 : 1,
+      exportId: randId('exp_'),
+      parentExportId: sourceSnapshot ? sourceSnapshot.exportId : null,
+      url: sourceSnapshot ? sourceSnapshot.url : pageUrl,
+      title: sourceSnapshot ? sourceSnapshot.title : pageTitle,
+      capturedAt: sourceSnapshot ? sourceSnapshot.capturedAt : now,
+      updatedAt: now,
+      updatedBy: updatedBy || '',
+      viewport: sourceSnapshot ? sourceSnapshot.viewport : { w: innerWidth, h: innerHeight },
+      dropped: sourceSnapshot ? sourceSnapshot.dropped : (fetchAsset.failed.size + lostSheets),
+      tombstones: tombstones || {},
+      comments: comments.map((c) => ({
+        id: String(c.id),
+        n: Number(c.n),
+        text: String(c.text || ''),
+        author: String(c.author || 'Anonymous'),
+        authorId: c.authorId ? String(c.authorId) : null,
+        createdAt: Number(c.createdAt) || now,
+        resolved: !!c.resolved,
+        resolvedAt: c.resolvedAt ? Number(c.resolvedAt) : null,
+        resolvedBy: c.resolvedBy ? String(c.resolvedBy) : null,
+        resolvedById: c.resolvedById ? String(c.resolvedById) : null,
+        anchor: { rx: Number(c.anchor.rx) || 0, ry: Number(c.anchor.ry) || 0, x: Number(c.anchor.x) || 0, y: Number(c.anchor.y) || 0 },
+        replies: (c.replies || []).map((r, idx) => ({
+          id: r.id ? String(r.id) : `r_${c.id}_${idx}`,
+          text: String(r.text || ''),
+          author: String(r.author || 'Anonymous'),
+          authorId: r.authorId ? String(r.authorId) : null,
+          createdAt: Number(r.createdAt) || now,
+        })),
+      })),
     };
     const jsonSafe = (v) => JSON.stringify(v).replace(/</g, '\\u003c');
+    const metaCommentData = ' pagepin:v2 ' + commentJsonSafe(data) + ' ';
     // The parser normalizes CRLF in script text; normalize first so the CSP hash matches.
-    const scriptText = `(${viewerSrc})(${jsonSafe(data)}, ${jsonSafe(uiCss)});`.replace(/\r\n?/g, '\n');
+    const scriptText = `(${viewerSrc})(${jsonSafe(uiCss)});`.replace(/\r\n?/g, '\n');
     const csp = `default-src 'none'; img-src data:; font-src data:; media-src data:; style-src 'unsafe-inline' data:; script-src 'sha256-${await sha256(scriptText)}'; form-action 'none'; base-uri 'none'`;
     const cspMeta = inert.createElement('meta');
     cspMeta.setAttribute('http-equiv', 'Content-Security-Policy');
@@ -837,11 +882,12 @@
     const opts = { keepIds: hostIds, csp, rootMark };
     let html = sanitizeToSafeHtml(inert, doctype, opts);
 
-    // 9. Insert the viewer textually, then prove the result: exactly one script (ours) and
-    //    nothing else the sanitizer would touch.
+    // 9. Insert the metadata comment + viewer textually, then prove the result: strictly one
+    //    metadata comment, strictly one script (ours), CSP at top of <head>, and nothing else the
+    //    sanitizer would touch.
     const at = html.lastIndexOf('</body>');
     if (at < 0) throw new Error('snapshot has no body');
-    html = html.slice(0, at) + '<script>' + scriptText + '</script>' + html.slice(at);
+    html = html.slice(0, at) + '<!--' + metaCommentData + '--><script>' + scriptText + '</script>' + html.slice(at);
     const verify = new DOMParser().parseFromString(html, 'text/html');
     const scripts = verify.querySelectorAll('script');
     if (scripts.length !== 1 || scripts[0].textContent !== scriptText) throw new Error('viewer script did not survive intact');
@@ -850,10 +896,21 @@
     if (!(first[0] && first[0].matches('meta[charset]') && first[1] && first[1].getAttribute('http-equiv') === 'Content-Security-Policy' && first[1].getAttribute('content') === csp)) {
       throw new Error('CSP is not at the top of <head>');
     }
+    const commentNodes = [];
+    const cw = verify.createTreeWalker(verify, NodeFilter.SHOW_COMMENT);
+    while (cw.nextNode()) commentNodes.push(cw.currentNode);
+    if (commentNodes.length !== 1 || commentNodes[0].parentNode !== verify.body || commentNodes[0].data !== metaCommentData) {
+      throw new Error('metadata comment did not survive intact');
+    }
+    if (JSON.parse(commentNodes[0].data.slice(' pagepin:v2 '.length)).v !== 2) {
+      throw new Error('metadata comment invalid');
+    }
     scripts[0].remove();
+    commentNodes[0].remove();
     if (sanitizeTree(verify, opts) !== 0) throw new Error('snapshot failed final safety check');
 
-    const banner = `<!-- Saved by PagePin from ${pageUrl.replace(/--/g, '%2D%2D').replace(/>/g, '%3E')} on ${new Date().toISOString()} -->`;
-    return { html: doctype + banner + '\n' + html.slice(doctype.length), dropped: data.dropped };
+    const bannerUrl = String(data.url || '').replace(/--/g, '%2D%2D').replace(/>/g, '%3E');
+    const banner = `<!-- Saved by PagePin from ${bannerUrl} on ${new Date().toISOString()} -->`;
+    return { html: doctype + banner + '\n' + html.slice(doctype.length), dropped: data.dropped, meta: data };
   };
 })();

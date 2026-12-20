@@ -117,8 +117,9 @@ const check = (name, ok, extra = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  
     check('no external http refs left (except links)', !/(src|url\()["']?http/.test(html.replace(/<a [^>]*>/g, '')));
     check('no page errors on live page', errors.length === 0, errors.join('; '));
 
-    // Open the export with the network OFF
+    // Open the export with the network OFF (standalone viewer, without auto-upgrading into the extension)
     for (const s of servers) s.close();
+    await sw.evaluate(() => chrome.storage.local.set({ 'pagepin:autoOpenSnapshot': false }));
     const view = await ctx.newPage();
     const verrs = [];
     view.on('pageerror', (e) => verrs.push(e.message));

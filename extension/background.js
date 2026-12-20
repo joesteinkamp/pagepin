@@ -4,9 +4,44 @@
 // 3. Downloads the export, so the page never gets a handle (blob URL) on the file.
 
 const MAX_ASSET_BYTES = 15 * 1024 * 1024;
+const USER_ID_KEY = 'pagepin:userId';
+const AUTO_OPEN_KEY = 'pagepin:autoOpenSnapshot';
 const EXT_MIME = { svg: 'image/svg+xml', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', avif: 'image/avif', ico: 'image/x-icon', woff: 'font/woff', woff2: 'font/woff2', ttf: 'font/ttf', otf: 'font/otf', css: 'text/css' };
 
-async function togglePagepin(tabId) {
+function randomHex(bytes = 12) {
+  const arr = new Uint8Array(bytes);
+  crypto.getRandomValues(arr);
+  return [...arr].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+let defaultsQueue = Promise.resolve();
+
+function ensureDefaults() {
+  const run = defaultsQueue.then(async () => {
+    const res = await chrome.storage.local.get([USER_ID_KEY, AUTO_OPEN_KEY]);
+    if (!res[USER_ID_KEY]) {
+      const uid = 'u_' + randomHex(12);
+      await chrome.storage.local.set({ [USER_ID_KEY]: uid });
+      res[USER_ID_KEY] = uid;
+    }
+    return res;
+  });
+  defaultsQueue = run.catch(() => {});
+  return run;
+}
+
+chrome.runtime.onInstalled.addListener((details) => {
+  ensureDefaults().catch(() => {});
+  if (details && details.reason === 'install') {
+    chrome.tabs.create({ url: chrome.runtime.getURL('options.html?welcome=1') }).catch(() => {});
+  }
+});
+
+chrome.runtime.onStartup.addListener(() => {
+  ensureDefaults().catch(() => {});
+});
+
+async function ensureInjected(tabId) {
   const [{ result: loaded } = {}] = await chrome.scripting.executeScript({
     target: { tabId },
     func: () => !!window.__pagepinLoaded,
@@ -14,12 +49,25 @@ async function togglePagepin(tabId) {
   if (!loaded) {
     await chrome.scripting.executeScript({ target: { tabId }, files: ['snapshot.js', 'viewer.js', 'content.js'] });
   }
+}
+
+async function togglePagepin(tabId) {
+  await ensureInjected(tabId);
   await chrome.scripting.executeScript({
     target: { tabId },
     func: () => window.__pagepinToggle && window.__pagepinToggle(),
   });
 }
 self.togglePagepin = togglePagepin; // exposed for tests
+
+async function activateSnapshot(tabId) {
+  await ensureInjected(tabId);
+  await chrome.scripting.executeScript({
+    target: { tabId },
+    func: () => window.__pagepinToggle && window.__pagepinToggle({ autoSnapshot: true }),
+  });
+}
+self.activateSnapshot = activateSnapshot; // exposed for tests
 
 async function flagUnavailable(tabId, why) {
   await chrome.action.setBadgeBackgroundColor({ tabId, color: '#d92d20' });
@@ -99,6 +147,26 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (msg.type === 'pagepin:fetch') return reply(fetchAsset(msg.url, msg.asText));
   if (msg.type === 'pagepin:sha256') return reply(sha256(msg.text).then((hash) => ({ hash })));
   if (msg.type === 'pagepin:prepare-download') return reply(ensureOffscreen().then(() => ({ ok: true })));
+  if (msg.type === 'pagepin:ensure-defaults') return reply(ensureDefaults());
+  if (msg.type === 'pagepin:open-options') {
+    return reply(chrome.runtime.openOptionsPage().then(() => ({ ok: true })));
+  }
+  if (msg.type === 'pagepin:snapshot-detected') {
+    if (sender.frameId !== 0) return;
+    return reply((async () => {
+      const defaults = await ensureDefaults();
+      if (defaults[AUTO_OPEN_KEY] !== false) {
+        await activateSnapshot(sender.tab.id);
+        return { activated: true };
+      }
+      const n = Number(msg.count);
+      const badge = n > 0 ? String(Math.min(n, 999)) : '•';
+      await chrome.action.setBadgeBackgroundColor({ tabId: sender.tab.id, color: '#5b4bff' });
+      await chrome.action.setBadgeText({ tabId: sender.tab.id, text: badge });
+      await chrome.action.setTitle({ tabId: sender.tab.id, title: 'PagePin snapshot detected — click to reply' });
+      return { activated: false };
+    })());
+  }
   if (msg.type === 'pagepin:download') {
     if (typeof msg.url !== 'string' || !msg.url.startsWith(OWN_BLOB)) return reply(Promise.reject(new Error('bad download url')));
     return reply((async () => {

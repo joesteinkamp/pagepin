@@ -81,6 +81,8 @@ const seedComment = (sel, extra = {}) => [{ id: 'aaa', n: 1, text: 'hi', author:
   });
   let [sw] = ctx.serviceWorkers();
   if (!sw) sw = await ctx.waitForEvent('serviceworker');
+  // This suite inspects the standalone read-only viewer on file:// exports (auto-upgrade is covered in test/collab.js).
+  await sw.evaluate(() => chrome.storage.local.set({ 'pagepin:autoOpenSnapshot': false }));
   const toggle = (url) => sw.evaluate(async (url) => { const tabs = await chrome.tabs.query({}); const t = tabs.filter((x) => x.url === url).pop(); await self.togglePagepin(t.id); }, url);
   const seed = (key, c) => sw.evaluate(([k, v]) => chrome.storage.local.set({ [k]: v }), [key, c]);
   // Comments are stored one key each ("pagepin:c:<id>") with their page in the value.

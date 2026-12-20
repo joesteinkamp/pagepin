@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PagePin Settings</title>
+  <style>
+    :root {
+      --accent: #5b4bff;
+      --accent-ink: #fff;
+      --ink: #1b1b1f;
+      --muted: #6b6b76;
+      --line: #e4e4ea;
+      --bg: #f6f6f9;
+      --surface: #fff;
+      --surface-2: #f6f6f9;
+      --warn: #b54708;
+      --warn-bg: #fffaeb;
+      --warn-line: #fedf89;
+      --ok: #067647;
+      --ok-bg: #ecfdf3;
+      --ok-line: #abefc6;
+      --shadow: 0 8px 28px rgba(15, 15, 30, .12), 0 1px 3px rgba(15, 15, 30, .08);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --ink: #ececf1;
+        --muted: #a2a2ad;
+        --line: #34343d;
+        --bg: #141418;
+        --surface: #1d1d22;
+        --surface-2: #26262d;
+        --warn: #fdb022;
+        --warn-bg: #2e2414;
+        --warn-line: #6b4e16;
+        --ok: #75e0a7;
+        --ok-bg: #13281e;
+        --ok-line: #1f5c3d;
+      }
+    }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; padding: 0; }
+    body {
+      font: 13px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      min-height: 100vh;
+      display: flex;
+      align-items: flex-start;
+      justify-content: center;
+      padding: 48px 16px;
+    }
+    .card {
+      width: min(480px, 100%);
+      background: var(--surface);
+      border: 1px solid var(--line);
+      border-radius: 14px;
+      box-shadow: var(--shadow);
+      overflow: hidden;
+    }
+    header {
+      padding: 20px 24px 16px;
+      border-bottom: 1px solid var(--line);
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    .pin-mark {
+      width: 30px;
+      height: 30px;
+      flex: none;
+      border-radius: 50% 50% 50% 4px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font: 600 12px/1 ui-sans-serif, system-ui, sans-serif;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, .2);
+    }
+    h1 {
+      margin: 0;
+      font-size: 16px;
+      font-weight: 600;
+    }
+    .subtitle {
+      margin: 2px 0 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    form {
+      padding: 20px 24px 24px;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+    .field label.title {
+      display: block;
+      font-weight: 600;
+      font-size: 13px;
+      margin-bottom: 6px;
+    }
+    input[type="text"] {
+      width: 100%;
+      padding: 9px 12px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--surface);
+      color: var(--ink);
+      font: 13px/1.4 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    }
+    input[type="text"]:focus-visible {
+      outline: none;
+      border-color: var(--accent);
+      box-shadow: 0 0 0 3px rgba(91, 75, 255, .2);
+    }
+    .help {
+      margin: 6px 0 0;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    .toggle-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 10px;
+      cursor: pointer;
+    }
+    .toggle-row input[type="checkbox"] {
+      margin: 2px 0 0;
+      accent-color: var(--accent);
+      width: 16px;
+      height: 16px;
+      flex: none;
+    }
+    .toggle-row .title {
+      font-weight: 600;
+      font-size: 13px;
+      display: block;
+    }
+    .toggle-row .help {
+      margin-top: 2px;
+    }
+    .file-card {
+      padding: 12px 14px;
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      background: var(--surface-2);
+    }
+    .file-card.ok {
+      background: var(--ok-bg);
+      border-color: var(--ok-line);
+    }
+    .file-card.warn {
+      background: var(--warn-bg);
+      border-color: var(--warn-line);
+    }
+    .file-card .label {
+      font-weight: 600;
+      font-size: 12px;
+      margin-bottom: 4px;
+    }
+    .file-card.ok .label { color: var(--ok); }
+    .file-card.warn .label { color: var(--warn); }
+    .file-card p {
+      margin: 0;
+      font-size: 12px;
+      color: var(--ink);
+    }
+    .file-card .actions {
+      margin-top: 10px;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding-top: 4px;
+    }
+    .status {
+      font-size: 12px;
+      color: var(--ok);
+      min-height: 18px;
+    }
+    .btn {
+      appearance: none;
+      border: 0;
+      padding: 8px 16px;
+      border-radius: 8px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      font: 600 12px/1.2 ui-sans-serif, system-ui, sans-serif;
+      cursor: pointer;
+    }
+    .btn.secondary {
+      background: var(--surface);
+      color: var(--ink);
+      border: 1px solid var(--line);
+      padding: 6px 12px;
+    }
+    .btn:focus-visible,
+    input[type="checkbox"]:focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <header>
+      <span class="pin-mark" aria-hidden="true">1</span>
+      <div>
+        <h1 id="heading">PagePin Settings</h1>
+        <p class="subtitle" id="subtitle">Configure how your name and exported snapshots behave.</p>
+      </div>
+    </header>
+    <form id="settings-form">
+      <div class="field">
+        <label class="title" for="author">Your name</label>
+        <input id="author" name="author" type="text" autocomplete="name" placeholder="e.g. Jordan Smith">
+        <p class="help">Shown to teammates when you export or reply to comments. Your own comments always display as &ldquo;Me&rdquo; to you.</p>
+      </div>
+
+      <label class="toggle-row" for="auto-open">
+        <input id="auto-open" name="auto-open" type="checkbox">
+        <span>
+          <span class="title">Auto-open on exported HTML files</span>
+          <span class="help">Automatically open PagePin in reply mode when you view an exported snapshot.</span>
+        </span>
+      </label>
+
+      <section class="file-card" id="file-card" aria-live="polite">
+        <div class="label" id="file-label">Local .html files</div>
+        <p id="file-text">Checking file access&hellip;</p>
+        <div class="actions" id="file-actions" hidden>
+          <button type="button" class="btn secondary" id="open-ext-details">Open extension settings</button>
+        </div>
+      </section>
+
+      <div class="row">
+        <span class="status" id="status" role="status" aria-live="polite"></span>
+        <button type="submit" class="btn" id="save-btn">Save</button>
+      </div>
+    </form>
+  </main>
+  <script src="options.js"></script>
+</body>
+</html>
