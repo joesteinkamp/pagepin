@@ -17,8 +17,19 @@ a **single self-contained HTML file**: the page snapshot with every comment bake
 | Comment mode | **C** (or the Comment button), then click anywhere |
 | Post | **⌘/Ctrl+Enter** or Post |
 | Reply / resolve / delete | Click a pin |
-| All comments, your name | List button in the toolbar |
-| Export | **Done · Export HTML** → downloads `pagepin-<host>-<date>.html` |
+| All comments, your name, settings | List button in the toolbar (gear icon opens Settings) |
+| Export | **Done · Export HTML** → downloads `pagepin-<host>-<date>.html` (`-r<N>-` on re-exports) |
+
+On install, PagePin opens its Settings page (`options.html`) to ask for your name and show whether
+local `.html` file access is enabled. Your name is written into exported snapshots for teammates;
+your own comments and replies still display as **Me** to you (matched by a random per-install ID).
+
+When a teammate with PagePin installed opens a v2 exported snapshot, PagePin detects the snapshot
+and automatically switches into reply mode (toggleable in Settings). They can reply to threads,
+resolve or reopen them, add new comment pins, delete their own threads, and click **Export updated
+HTML** to download revision `r2`, `r3`, and so on. On downloaded `file://` exports, Chrome requires
+enabling **Allow access to file URLs** in `chrome://extensions` for automatic reply mode; otherwise
+the standalone read-only viewer runs and shows a hint in the panel footer.
 
 Comments are saved per page in `chrome.storage.local` (one key per comment, so several tabs
 on the same page never overwrite each other), and survive reloads. A "page" is origin + path +
@@ -44,8 +55,12 @@ top of open modal dialogs.
 - Form values frozen, except secrets: password fields (including ones a "show password" toggle
   turned into text), hidden inputs, card / one-time-code fields, fields named like secrets, and
   CSRF meta tags are dropped. The page URL is saved without its query string.
-- A small read-only viewer: pins, thread popovers, a comments panel, show-resolved / hide-pins
-  toggles, **j/k** to step through comments
+- A single structured HTML comment (`<!-- pagepin:v2 {...} -->`) directly inside `<body>` as the
+  single source of truth for snapshot provenance, comments, reply IDs, resolve state, and tombstones
+  (with `<`, `>`, and `--` JSON-escaped so comment breakouts are impossible)
+- A small read-only viewer (reading that comment and removing its own `<script>` on load): pins,
+  thread popovers, a comments panel, show-resolved / hide-pins toggles, **j/k** to step through
+  comments — and automatic handoff into interactive reply mode when PagePin is installed
 
 ### How the export stays safe
 
@@ -66,9 +81,16 @@ top of open modal dialogs.
    page-placed nodes can't push the CSP out of `<head>`, and the final file is checked to have
    it there. Remote resource URLs anywhere (attributes, inline styles, `<style>`) are removed
    by the sanitizer, so the CSP is a second line of defence rather than the only one.
-5. The viewer is inserted last and the final file is re-parsed to prove it holds exactly one
-   script (ours), the CSP at the top of `<head>`, and nothing the sanitizer would remove. The
-   viewer removes its own script element on load, so the comment data isn't in the DOM.
+   On exported snapshots, edits are stored under an isolated per-origin/file and per-`exportId`
+   bucket (`pagepin:snap:<bucket>:<exportId>:{c,r,s,t}:...`), never under live-page storage, so
+   concurrent tabs merge without losing edits and a spoofed export cannot poison live comments.
+   Strict four-point auto-detection (`data-pagepin-snapshot`, `<meta charset="utf-8">` + exact
+   PagePin CSP `<meta>` at top of `<head>`, zero `<script>` elements, and strictly one schema-valid
+   `pagepin:v2` comment in `<body>`) prevents ordinary live pages from spoofing auto-activation.
+5. The viewer is inserted last and the final file is re-parsed to prove it holds strictly one
+   metadata comment in `<body>`, strictly one script (ours), the CSP at the top of `<head>`, and
+   nothing the sanitizer would remove. The viewer removes its own script element on load, so the
+   script isn't in the DOM (and CSS can't match or leak HTML comments).
 6. The file is streamed to an extension-only offscreen document and downloaded by the service
    worker, so the page never gets a handle on it (and exports over 64 MB work).
 
@@ -101,7 +123,7 @@ top of open modal dialogs.
 `scripting` injects the UI only when you click the icon. A small `early.js` runs at
 `document_start` on every page: it registers PagePin's keyboard/focus isolation before the
 page's own handlers (inactive until PagePin is on) and notes inputs that were switched from
-`type=password` to text, so those values never reach an export. It sends nothing anywhere. `storage` keeps comments.
+`type=password` to text, so those values never reach an export. It also checks the four snapshot markers on load and notifies the extension's own service worker (`pagepin:snapshot-detected`) if a v2 export is opened; it sends nothing over the network. `storage` keeps comments.
 `downloads` + `offscreen` save the export without exposing it to the page. `<all_urls>` host
 access lets the exporter fetch cross-origin CSS, fonts and images to inline them.
 
@@ -111,9 +133,11 @@ access lets the exporter fetch cross-origin CSS, fonts and images to inline them
 export CHROME_PATH=/path/to/chromium NODE_PATH=$(npm root -g)
 node test/e2e.js       # happy path: comment, reply, resolve, persist, export, open offline
 node test/hostile.js   # regression suite: XSS/exfil vectors, leaks, cascade, SPA, keys, zoom
+node test/collab.js    # onboarding, "Me" vs teammate, v2 comment metadata, auto-reply, r1→r2, concurrency, security
 ```
 
-Both load the unpacked extension in headless Chromium. `e2e.js` uses `test/site/`;
+All three load the unpacked extension in headless Chromium. `e2e.js` uses `test/site/`;
 `hostile.js` uses `test/hostile-site/` served from two origins (127.0.0.1:18811 and
-localhost:18812) so cross-site behaviour is real. Every case in `hostile.js` was a reproduced bug.
+localhost:18812) so cross-site behaviour is real; `collab.js` tests onboarding, `"Me"` vs teammate
+names, v2 HTML comment metadata, auto-reply, two-tab concurrency, and `r1→r2` re-exports. Every case in `hostile.js` was a reproduced bug.
 `test/make-icons.js` regenerates `extension/icons/`.

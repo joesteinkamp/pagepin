@@ -5,7 +5,16 @@
   window.__pagepinLoaded = true;
 
   const AUTHOR_KEY = 'pagepin:author';
+  const USER_ID_KEY = 'pagepin:userId';
   const HOST_ID = 'pagepin-root';
+  const META_PREFIX = ' pagepin:v2 ';
+  const isHttpUrl = (u) => /^https?:\/\//i.test(String(u || ''));
+  const fmtDate = (t) => new Date(t).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' });
+  const randomHex = (bytes = 12) => {
+    const arr = new Uint8Array(bytes);
+    crypto.getRandomValues(arr);
+    return [...arr].map((b) => b.toString(16).padStart(2, '0')).join('');
+  };
   // ---------- shared visual language (used live AND in the exported viewer) ----------
   const UI_CSS = `
 :host { all: initial; }
@@ -95,12 +104,17 @@
     trash: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></svg>',
     x: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>',
     download: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>',
+    settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>',
   };
 
   const EXTRA_CSS = `
 .confirm { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px 8px 14px; background:#fff1f1; color:#a11; border-bottom:1px solid var(--line); font-size:12px; font-weight:600; }
 @media (prefers-color-scheme: dark) { .confirm { background:#3a1d1f; color:#ffb4b4; } }
 .btn.danger { background:#d92d20; }
+.panel .sub.warn { color:#b54708; margin-top:4px; }
+@media (prefers-color-scheme: dark) { .panel .sub.warn { color:#fdb022; } }
+.src { color:var(--accent); text-decoration:none; }
+.src:hover { text-decoration:underline; }
 `;
   const CSS_ALL = UI_CSS + EXTRA_CSS;
   const HOST_STYLE = 'position:fixed!important;inset:0!important;width:100vw!important;height:100vh!important;max-width:none!important;max-height:none!important;margin:0!important;padding:0!important;border:0!important;background:transparent!important;overflow:visible!important;pointer-events:none!important;z-index:2147483647!important;display:block!important;';
@@ -108,12 +122,20 @@
   // ---------- state ----------
   const state = {
     on: false, busy: false, mode: false, panel: false, showResolved: true,
-    key: null, comments: [], author: 'Me',
+    key: null, comments: [], author: '', userId: null,
+    snapshot: null, snapBucketKey: null, tombstones: {}, unlockedScroll: [],
     openId: null, draft: null, confirmDelete: null, focusPop: false,
   };
 
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const initials = (n) => (n || '?').trim().split(/\s+/).map((w) => w[0]).slice(0, 2).join('').toUpperCase();
+  const displayAuthor = (m) => {
+    if (m && m.authorId && state.userId && m.authorId === state.userId) return 'Me';
+    if ((!m || !m.authorId) && !state.snapshot) return 'Me';
+    return (m && m.author) || 'Anonymous';
+  };
+  const exportAuthorName = () => (state.author || '').trim() || 'Anonymous';
+  const canDeleteComment = (c) => !state.snapshot || !!(c && c.authorId && state.userId && c.authorId === state.userId);
   const ago = (t) => {
     const s = Math.round((Date.now() - t) / 1000);
     if (s < 60) return 'just now';
@@ -128,7 +150,173 @@
   // Each comment is its own storage key ("pagepin:c:<id>", value carries its page), so two tabs
   // never overwrite each other and a delete is a single key removal (no resurrection races).
   const PREFIX = 'pagepin:c:';
+  const TOMB = 'pagepin:t:';
   const deletedHere = new Set();
+  const SAFE_ID_RE = /^[a-zA-Z0-9_-]{8,64}$/;
+  const snapPrefix = () => 'pagepin:snap:' + state.snapBucketKey + ':';
+
+  function readSnapshotMeta() {
+    if (!document.documentElement || !document.documentElement.hasAttribute('data-pagepin-snapshot')) return null;
+    if (!document.body) return { legacyV1: true };
+    const hits = [];
+    for (const node of document.body.childNodes) {
+      if (node.nodeType === 8 && node.data.startsWith(META_PREFIX)) hits.push(node);
+    }
+    if (hits.length !== 1) return { legacyV1: true };
+    let raw;
+    try { raw = JSON.parse(hits[0].data.slice(META_PREFIX.length)); } catch { return { legacyV1: true }; }
+    if (!raw || raw.v !== 2 || typeof raw.snapshotId !== 'string' || !SAFE_ID_RE.test(raw.snapshotId)
+      || typeof raw.exportId !== 'string' || !SAFE_ID_RE.test(raw.exportId)
+      || !Number.isInteger(raw.revision) || raw.revision < 1
+      || !Array.isArray(raw.comments) || raw.comments.length > 10000) {
+      return { legacyV1: true };
+    }
+    const tombstones = {};
+    if (raw.tombstones && typeof raw.tombstones === 'object' && !Array.isArray(raw.tombstones)) {
+      for (const [k, v] of Object.entries(raw.tombstones)) {
+        const ts = Number(v);
+        if (k && Number.isFinite(ts) && ts > 0) tombstones[k] = ts;
+      }
+    }
+    const comments = raw.comments.filter((c) => c && typeof c.id === 'string' && c.id).map((c) => ({
+      id: String(c.id),
+      n: Number(c.n) || 1,
+      text: String(c.text || ''),
+      author: String(c.author || 'Anonymous'),
+      authorId: c.authorId ? String(c.authorId) : null,
+      createdAt: Number(c.createdAt) || 0,
+      resolved: !!c.resolved,
+      resolvedAt: c.resolvedAt ? Number(c.resolvedAt) : null,
+      resolvedBy: c.resolvedBy ? String(c.resolvedBy) : null,
+      resolvedById: c.resolvedById ? String(c.resolvedById) : null,
+      anchor: c.anchor && typeof c.anchor === 'object'
+        ? { rx: Number(c.anchor.rx) || 0, ry: Number(c.anchor.ry) || 0, x: Number(c.anchor.x) || 0, y: Number(c.anchor.y) || 0 }
+        : { rx: 0, ry: 0, x: 0, y: 0 },
+      replies: Array.isArray(c.replies) ? c.replies.filter((r) => r && typeof r === 'object').map((r, i) => ({
+        id: r.id ? String(r.id) : `r_${c.id}_${i}`,
+        text: String(r.text || ''),
+        author: String(r.author || 'Anonymous'),
+        authorId: r.authorId ? String(r.authorId) : null,
+        createdAt: Number(r.createdAt) || 0,
+      })) : [],
+    }));
+    const vp = raw.viewport && typeof raw.viewport === 'object'
+      ? { w: Number(raw.viewport.w) || innerWidth, h: Number(raw.viewport.h) || innerHeight }
+      : { w: innerWidth, h: innerHeight };
+    return {
+      v: 2,
+      snapshotId: raw.snapshotId,
+      revision: raw.revision,
+      exportId: raw.exportId,
+      parentExportId: typeof raw.parentExportId === 'string' ? raw.parentExportId : null,
+      url: typeof raw.url === 'string' ? raw.url : '',
+      title: typeof raw.title === 'string' ? raw.title : '',
+      capturedAt: Number(raw.capturedAt) || Date.now(),
+      updatedAt: Number(raw.updatedAt) || Number(raw.capturedAt) || Date.now(),
+      updatedBy: typeof raw.updatedBy === 'string' ? raw.updatedBy : '',
+      viewport: vp,
+      dropped: Number(raw.dropped) || 0,
+      tombstones,
+      comments,
+    };
+  }
+
+  function pickResolution(a, b) {
+    if (!a) return b;
+    if (!b) return a;
+    const ta = Number(a.resolvedAt) || 0, tb = Number(b.resolvedAt) || 0;
+    if (ta !== tb) return tb > ta ? b : a;
+    const ua = String(a.resolvedById || ''), ub = String(b.resolvedById || '');
+    if (ua !== ub) return ub > ua ? b : a;
+    return (b.resolved ? 1 : 0) > (a.resolved ? 1 : 0) ? b : a;
+  }
+
+  function mergeSnapshot(meta, allStorage) {
+    const sp = snapPrefix();
+    const tombstones = { ...(meta.tombstones || {}) };
+    const roots = new Map();
+    const repliesByComment = new Map();
+    const resByComment = new Map();
+
+    const addReply = (cid, r) => {
+      if (!r || !r.id) return;
+      if (!repliesByComment.has(cid)) repliesByComment.set(cid, new Map());
+      repliesByComment.get(cid).set(r.id, r);
+    };
+
+    for (const c of meta.comments) {
+      roots.set(c.id, {
+        id: c.id, n: c.n, text: c.text, author: c.author, authorId: c.authorId,
+        createdAt: c.createdAt, anchor: c.anchor,
+      });
+      resByComment.set(c.id, {
+        resolved: !!c.resolved,
+        resolvedAt: c.resolvedAt || null,
+        resolvedBy: c.resolvedBy || null,
+        resolvedById: c.resolvedById || null,
+      });
+      for (let i = 0; i < (c.replies || []).length; i++) {
+        const r = c.replies[i];
+        addReply(c.id, { ...r, id: r.id || `r_${c.id}_${i}` });
+      }
+    }
+
+    for (const [k, v] of Object.entries(allStorage || {})) {
+      if (!k.startsWith(sp)) continue;
+      const rest = k.slice(sp.length);
+      if (rest.startsWith('t:')) {
+        const id = rest.slice(2);
+        const ts = Number(v) || 0;
+        if (id && ts > (tombstones[id] || 0)) tombstones[id] = ts;
+      } else if (rest.startsWith('c:') && v && typeof v === 'object' && v.id) {
+        roots.set(v.id, v);
+      } else if (rest.startsWith('r:') && v && typeof v === 'object' && v.id) {
+        const sep = rest.lastIndexOf(':');
+        const cid = (typeof v.commentId === 'string' && v.commentId) ? v.commentId : (sep > 2 ? rest.slice(2, sep) : '');
+        if (cid) addReply(cid, v);
+      } else if (rest.startsWith('s:') && v && typeof v === 'object') {
+        const cid = rest.slice(2);
+        resByComment.set(cid, pickResolution(resByComment.get(cid), v));
+      }
+    }
+
+    const merged = [];
+    for (const [id, root] of roots) {
+      if (tombstones[id] && tombstones[id] >= (Number(root.createdAt) || 0)) continue;
+      const res = resByComment.get(id) || { resolved: false, resolvedAt: null, resolvedBy: null, resolvedById: null };
+      const rMap = repliesByComment.get(id);
+      const replies = [];
+      if (rMap) {
+        for (const r of rMap.values()) {
+          if (tombstones[r.id] && tombstones[r.id] >= (Number(r.createdAt) || 0)) continue;
+          replies.push(r);
+        }
+        replies.sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+      }
+      merged.push({
+        ...root,
+        resolved: !!res.resolved,
+        resolvedAt: res.resolvedAt || null,
+        resolvedBy: res.resolvedBy || null,
+        resolvedById: res.resolvedById || null,
+        replies,
+      });
+    }
+    merged.sort((a, b) => (Number(a.n) || 0) - (Number(b.n) || 0) || (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
+    return { comments: merged, tombstones };
+  }
+
+  async function ensureUserId(all) {
+    if (all && all[USER_ID_KEY]) { state.userId = all[USER_ID_KEY]; return; }
+    try {
+      const defaults = await chrome.runtime.sendMessage({ type: 'pagepin:ensure-defaults' });
+      if (defaults && defaults[USER_ID_KEY]) { state.userId = defaults[USER_ID_KEY]; return; }
+    } catch {}
+    const id = 'u_' + randomHex(12);
+    state.userId = id;
+    await chrome.storage.local.set({ [USER_ID_KEY]: id });
+  }
+
   // Only tracking params are ignored: anything else (?p=123, ?t=topic, ?tab=…) can be the
   // page's identity. Typed drafts are protected from URL changes separately (checkRoute).
   const VOLATILE_PARAM = /^(utm_[a-z]+|fbclid|gclid|dclid|gbraid|wbraid|msclkid|mc_cid|mc_eid|_ga|_gl|igshid|yclid|twclid|ttclid|li_fat_id|mkt_tok|_hsenc|_hsmi|si)$/i;
@@ -141,8 +329,20 @@
     return loc.origin + loc.pathname + q + h;
   }
   async function load() {
-    state.key = pageKey();
     const all = await chrome.storage.local.get(null);
+    await ensureUserId(all);
+    state.author = typeof all[AUTHOR_KEY] === 'string' && all[AUTHOR_KEY] !== 'Me' ? all[AUTHOR_KEY] : '';
+    if (state.snapshot) {
+      state.snapBucketKey = (location.protocol === 'file:' ? 'file' : location.origin) + ':' + state.snapshot.exportId;
+      state.key = null;
+      const merged = mergeSnapshot(state.snapshot, all);
+      state.comments = merged.comments;
+      state.tombstones = merged.tombstones;
+      return;
+    }
+    state.snapBucketKey = null;
+    state.tombstones = {};
+    state.key = pageKey();
     // Migrate the v0.1/0.2 format (one array per page) for this origin, each filed under the
     // page its own URL maps to.
     const legacy = Object.keys(all).filter((k) => k.startsWith('pagepin:' + location.origin) && Array.isArray(all[k]));
@@ -161,10 +361,8 @@
       .filter(([k, v]) => k.startsWith(PREFIX) && v && v.page === state.key)
       .map(([, v]) => v)
       .sort((a, b) => a.n - b.n || a.createdAt - b.createdAt);
-    state.author = all[AUTHOR_KEY] || 'Me';
   }
   // Deletes leave a tombstone so a concurrent resolve/reply in another tab can't resurrect it.
-  const TOMB = 'pagepin:t:';
   async function saveOne(c) {
     c.page = c.page || state.key;
     const t = await chrome.storage.local.get(TOMB + c.id);
@@ -178,6 +376,34 @@
   chrome.storage.onChanged.addListener((changes, area) => {
     if (area !== 'local' || !state.on) return;
     let dirty = false;
+    if (changes[USER_ID_KEY] && changes[USER_ID_KEY].newValue) {
+      state.userId = changes[USER_ID_KEY].newValue;
+      dirty = true;
+    }
+    if (changes[AUTHOR_KEY]) {
+      const active = root && root.activeElement;
+      const editingAuthor = active && active.dataset && active.dataset.field === 'author';
+      if (!editingAuthor) {
+        const next = typeof changes[AUTHOR_KEY].newValue === 'string' && changes[AUTHOR_KEY].newValue !== 'Me' ? changes[AUTHOR_KEY].newValue : '';
+        if (next !== state.author) { state.author = next; dirty = true; }
+      }
+    }
+    if (state.snapshot) {
+      const sp = snapPrefix();
+      if (Object.keys(changes).some((k) => k.startsWith(sp))) {
+        chrome.storage.local.get(null).then((all) => {
+          if (!state.on || !state.snapshot) return;
+          const merged = mergeSnapshot(state.snapshot, all);
+          state.comments = merged.comments;
+          state.tombstones = merged.tombstones;
+          if (state.openId && !byId(state.openId)) state.openId = null;
+          render();
+        }).catch(() => {});
+        return;
+      }
+      if (dirty) render();
+      return;
+    }
     for (const [k, ch] of Object.entries(changes)) {
       if (k.startsWith(TOMB) && ch.newValue) {
         const id = k.slice(TOMB.length);
@@ -273,7 +499,16 @@
   // Resolution is cached briefly so pins on changing content (clocks, prices) don't rescan the
   // whole DOM on every scroll frame.
   const anchorCache = new WeakMap();
-  function resolveAnchorEl(a) {
+  function resolveAnchorEl(a, commentId) {
+    if (state.snapshot && commentId) {
+      const matches = [];
+      for (const el of document.querySelectorAll('[data-pp-anchor]')) {
+        if ((host && host.contains(el)) || el.closest('[data-pp-viewer-host]')) continue;
+        if (el.getAttribute('data-pp-anchor').split(' ').includes(commentId)) matches.push(el);
+      }
+      if (matches.length === 1) return matches[0];
+    }
+    if (!a) return null;
     const hit = anchorCache.get(a);
     if (hit && hit.el && hit.el.isConnected && performance.now() - hit.t < 750) return hit.el;
     const el = resolveAnchorUncached(a);
@@ -304,8 +539,8 @@
     return el; // content changed in place: the selector is still the best guess
   }
 
-  function pinPos(a) {
-    const el = resolveAnchorEl(a), z = zoom();
+  function pinPos(a, commentId) {
+    const el = resolveAnchorEl(a, commentId), z = zoom();
     if (el) {
       const r = el.getBoundingClientRect();
       if (r.width || r.height) return { x: (r.left + a.rx * r.width) / z, y: (r.top + a.ry * r.height) / z };
@@ -380,7 +615,7 @@
 
   function renderPins(keep = {}) {
     const html = visible().map((c) => {
-      const p = pinPos(c.anchor);
+      const p = pinPos(c.anchor, c.id);
       return `<button class="pin${c.resolved ? ' resolved' : ''}${state.openId === c.id ? ' active' : ''}" data-act="open" data-id="${esc(c.id)}"
         style="left:${p.x}px;top:${p.y}px" aria-label="Comment ${Number(c.n)}: ${esc(c.text.slice(0, 60))}">${Number(c.n)}</button>`;
     });
@@ -420,15 +655,17 @@
     }
     const c = state.openId && byId(state.openId);
     if (!c) return '';
-    const pos = popPos(pinPos(c.anchor));
-    const msgs = [c, ...(c.replies || [])].map((m) => `<div class="msg"><div class="who"><span class="av">${esc(initials(m.author))}</span>
-      <span class="name">${esc(m.author)}</span><span class="time">${ago(m.createdAt)}</span></div><div class="body">${esc(m.text)}</div></div>`).join('');
-    const confirm = state.confirmDelete === c.id
+    const pos = popPos(pinPos(c.anchor, c.id));
+    const msgs = [c, ...(c.replies || [])].map((m) => `<div class="msg"><div class="who"><span class="av">${esc(initials(displayAuthor(m)))}</span>
+      <span class="name">${esc(displayAuthor(m))}</span><span class="time">${ago(m.createdAt)}</span></div><div class="body">${esc(m.text)}</div></div>`).join('');
+    const allowDel = canDeleteComment(c);
+    const confirm = allowDel && state.confirmDelete === c.id
       ? `<div class="confirm" role="alert">Delete this thread?<span><button class="btn ghost" data-act="cancel-delete">Cancel</button> <button class="btn danger" data-act="confirm-delete">Delete</button></span></div>` : '';
+    const delBtn = allowDel ? `<button class="ib" data-act="delete" title="Delete thread" aria-label="Delete thread">${ICON.trash}</button>` : '';
     return `<div class="pop" style="left:${pos.left}px;top:${pos.top}px" role="dialog" aria-label="Comment ${Number(c.n)}">
       <div class="head"><span class="t">#${Number(c.n)}${c.resolved ? ' · Resolved' : ''}</span><span class="icons">
       <button class="ib${c.resolved ? ' on' : ''}" data-act="resolve" title="${c.resolved ? 'Reopen' : 'Resolve'}" aria-label="${c.resolved ? 'Reopen' : 'Resolve'}">${ICON.check}</button>
-      <button class="ib" data-act="delete" title="Delete thread" aria-label="Delete thread">${ICON.trash}</button>
+      ${delBtn}
       <button class="ib" data-act="close" title="Close" aria-label="Close">${ICON.x}</button></span></div>
       ${confirm}${msgs}
       <div class="compose"><textarea data-field="reply" placeholder="Reply…" aria-label="Reply"></textarea>
@@ -437,21 +674,31 @@
 
   function renderFloat() {
     const open = state.comments.filter((c) => !c.resolved).length;
+    const exportLabel = state.snapshot ? 'Export updated HTML' : 'Done · Export HTML';
     const bar = `<div class="bar" role="toolbar" aria-label="PagePin">
       <button data-act="mode" aria-pressed="${state.mode}" title="Comment mode (C)">${ICON.comment}Comment <span class="kbd">C</span></button>
       <button data-act="panel" aria-pressed="${state.panel}" title="All comments" aria-label="All comments, ${open} open">${ICON.list}<span class="count">${open}</span></button>
       <span class="sep"></span>
-      <button class="primary" data-act="export" title="Download a self-contained HTML snapshot with comments">${ICON.download}Done · Export HTML</button>
+      <button class="primary" data-act="export" title="Download a self-contained HTML snapshot with comments">${ICON.download}${exportLabel}</button>
       <button data-act="quit" title="Close PagePin (comments are kept)" aria-label="Close PagePin">${ICON.x}</button></div>`;
     let panel = '';
     if (state.panel) {
       const items = state.comments.filter((c) => state.showResolved || !c.resolved);
-      panel = `<aside class="panel" aria-label="Comments"><header><h2>Comments</h2><div class="sub">${esc(location.host + location.pathname)}</div>
+      const subHtml = state.snapshot
+        ? `${isHttpUrl(state.snapshot.url)
+            ? `<div class="sub"><a class="src" href="${esc(state.snapshot.url)}" target="_blank" rel="noopener noreferrer">${esc(state.snapshot.title || state.snapshot.url)}</a></div>`
+            : `<div class="sub">${esc(state.snapshot.title || state.snapshot.url || 'Exported snapshot')}</div>`}
+           <div class="sub">Rev ${Number(state.snapshot.revision)} · Captured ${fmtDate(state.snapshot.capturedAt)}</div>`
+        : `<div class="sub">${esc(location.host + location.pathname)}</div>`;
+      const nameWarn = !state.author.trim() ? '<div class="sub warn">Set your name so others see who commented</div>' : '';
+      panel = `<aside class="panel" aria-label="Comments"><header>
+        <div class="row"><h2>Comments</h2><button class="ib" data-act="settings" title="Settings" aria-label="Settings">${ICON.settings}</button></div>
+        ${subHtml}${nameWarn}
         <div class="tools"><label><input type="checkbox" data-field="show-resolved" ${state.showResolved ? 'checked' : ''}> Show resolved</label>
-        <label>Name <input type="text" data-field="author" value="${esc(state.author)}" aria-label="Your name"></label></div></header>
+        <label>Name <input type="text" data-field="author" value="${esc(state.author)}" placeholder="Your name" aria-label="Your name"></label></div></header>
         <div class="list">${items.length ? items.map((c) => `<div class="item${c.resolved ? ' resolved' : ''}${state.openId === c.id ? ' active' : ''}" tabindex="0" data-act="focus" data-id="${esc(c.id)}">
           <span class="num">${Number(c.n)}</span><div><div class="body">${esc(c.text)}</div>
-          <div class="meta">${esc(c.author)} · ${ago(c.createdAt)}${(c.replies || []).length ? ' · ' + c.replies.length + ' repl' + (c.replies.length > 1 ? 'ies' : 'y') : ''}</div></div></div>`).join('')
+          <div class="meta">${esc(displayAuthor(c))} · ${ago(c.createdAt)}${(c.replies || []).length ? ' · ' + c.replies.length + ' repl' + (c.replies.length > 1 ? 'ies' : 'y') : ''}${c.resolved ? ' · Resolved' : ''}</div></div></div>`).join('')
           : '<div class="empty">No comments yet.<br>Press <b>C</b>, then click anywhere on the page.</div>'}</div></aside>`;
     }
     const keepToast = ui.float.querySelector('.toast');
@@ -479,11 +726,18 @@
     const text = ta && ta.value.trim();
     if (!text || !state.draft) return;
     const n = state.comments.reduce((m, c) => Math.max(m, c.n), 0) + 1;
-    const c = { id: uid(), n, text, author: state.author, createdAt: Date.now(), resolved: false, replies: [], anchor: state.draft.anchor };
+    const now = Date.now();
+    const author = exportAuthorName();
+    const c = { id: uid(), n, text, author, authorId: state.userId, createdAt: now, resolved: false, resolvedAt: null, resolvedBy: null, resolvedById: null, replies: [], anchor: state.draft.anchor };
     state.comments.push(c);
     state.draft = null; state.openId = null;
     ta.value = '';
     render();
+    if (state.snapshot) {
+      const { replies, resolved, resolvedAt, resolvedBy, resolvedById, ...root } = c;
+      await chrome.storage.local.set({ [snapPrefix() + 'c:' + c.id]: root });
+      return;
+    }
     await saveOne(c);
     if (pageKey() !== state.key) { toast('Saved on the previous page (the URL changed while you typed)', 4000); checkRoute(); }
   }
@@ -493,10 +747,15 @@
     const text = ta && ta.value.trim();
     const c = byId(state.openId);
     if (!text || !c) return;
+    const r = { id: 'r_' + uid(), text, author: exportAuthorName(), authorId: state.userId, createdAt: Date.now() };
     c.replies = c.replies || [];
-    c.replies.push({ text, author: state.author, createdAt: Date.now() });
+    c.replies.push(r);
     ta.value = '';
     render();
+    if (state.snapshot) {
+      await chrome.storage.local.set({ [snapPrefix() + 'r:' + c.id + ':' + r.id]: { ...r, commentId: c.id } });
+      return;
+    }
     await saveOne(c);
   }
 
@@ -535,7 +794,7 @@
         // Pins live in a fixed top-layer host, so scrolling the pin itself moves nothing: scroll
         // its anchor (or, with the anchor gone, the saved document position) into view.
         const c = byId(id), behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
-        const el = c && resolveAnchorEl(c.anchor);
+        const el = c && resolveAnchorEl(c.anchor, c.id);
         if (el && el.isConnected) el.scrollIntoView({ block: 'center', inline: 'nearest', behavior });
         else if (c) scrollTo({ top: Math.max(0, c.anchor.y - innerHeight / 2), behavior });
         break;
@@ -543,25 +802,54 @@
       case 'close': closePop(); break;
       case 'resolve': {
         const c = byId(state.openId);
-        if (c) { c.resolved = !c.resolved; render(); saveOne(c); }
+        if (c) {
+          c.resolved = !c.resolved;
+          c.resolvedAt = Math.max(Date.now(), (Number(c.resolvedAt) || 0) + 1);
+          c.resolvedBy = exportAuthorName();
+          c.resolvedById = state.userId;
+          render();
+          if (state.snapshot) {
+            chrome.storage.local.set({ [snapPrefix() + 's:' + c.id]: { resolved: c.resolved, resolvedAt: c.resolvedAt, resolvedBy: c.resolvedBy, resolvedById: c.resolvedById } });
+          } else saveOne(c);
+        }
         break;
       }
-      case 'delete': state.confirmDelete = state.openId; render(); break;
+      case 'delete': {
+        const c = byId(state.openId);
+        if (c && canDeleteComment(c)) { state.confirmDelete = state.openId; render(); }
+        break;
+      }
       case 'cancel-delete': state.confirmDelete = null; render(); break;
       case 'confirm-delete': {
         const c = byId(state.confirmDelete);
-        if (c) {
+        if (c && canDeleteComment(c)) {
           state.comments = state.comments.filter((x) => x.id !== c.id);
           state.openId = null; state.confirmDelete = null;
           deletedHere.add(c.id);
           render();
-          removeOne(c.id);
+          if (state.snapshot) {
+            const ts = Math.max(Date.now(), (Number(c.createdAt) || 0) + 1, (Number(state.tombstones[c.id]) || 0) + 1);
+            state.tombstones[c.id] = ts;
+            const sp = snapPrefix();
+            chrome.storage.local.get(null).then(async (all) => {
+              const delKeys = [sp + 'c:' + c.id, sp + 's:' + c.id];
+              const rPrefix = sp + 'r:' + c.id + ':';
+              for (const k of Object.keys(all)) if (k.startsWith(rPrefix)) delKeys.push(k);
+              await chrome.storage.local.set({ [sp + 't:' + c.id]: ts });
+              await chrome.storage.local.remove(delKeys);
+            }).catch(() => {});
+          } else removeOne(c.id);
         }
         break;
       }
       case 'reply': reply(); break;
       case 'mode': setMode(!state.mode); break;
       case 'panel': state.panel = !state.panel; render(); break;
+      case 'settings': {
+        const p = chrome.runtime.sendMessage({ type: 'pagepin:open-options' });
+        if (p && p.catch) p.catch(() => {});
+        break;
+      }
       case 'export':
         if (state.exporting) return;
         if (typedText() && !confirm('Export without the comment you\'re typing? It stays here so you can post it after.')) return;
@@ -576,8 +864,8 @@
     if (f === 'draft') { const b = q('[data-act="post"]'); if (b) b.disabled = !t.value.trim(); }
     if (f === 'reply') { const b = q('[data-act="reply"]'); if (b) b.disabled = !t.value.trim(); }
     if (f === 'author') {
-      state.author = t.value.trim() || 'Me';
-      chrome.storage.local.set({ [AUTHOR_KEY]: state.author });
+      state.author = t.value;
+      chrome.storage.local.set({ [AUTHOR_KEY]: t.value.trim() });
     }
   }
 
@@ -617,6 +905,9 @@
       if (okToDiscard()) closePop();
     } else if (e.key === 'Enter' && t.dataset && t.dataset.act === 'focus') {
       t.click();
+    } else if ((e.key === 'c' || e.key === 'C') && !e.metaKey && !e.ctrlKey && !e.altKey && !isTyping(e)) {
+      e.preventDefault();
+      setMode(!state.mode);
     }
   }
 
@@ -668,13 +959,14 @@
     for (const b of ui.pins.querySelectorAll('.pin[data-id]')) {
       const c = byId(b.dataset.id);
       if (!c) continue;
-      const p = pinPos(c.anchor);
+      const p = pinPos(c.anchor, c.id);
       b.style.left = p.x + 'px'; b.style.top = p.y + 'px';
     }
-    const cur = state.draft ? state.draft.anchor : state.openId && byId(state.openId)?.anchor;
+    const openC = state.openId && byId(state.openId);
+    const cur = state.draft ? state.draft.anchor : openC?.anchor;
     const pop = ui.pins.querySelector('.pop');
     if (cur && pop) {
-      const p = pinPos(cur), pos = popPos(p);
+      const p = pinPos(cur, state.draft ? null : openC?.id), pos = popPos(p);
       pop.style.left = pos.left + 'px'; pop.style.top = pos.top + 'px';
       fitPop();
       const d = ui.pins.querySelector('.pin.draft');
@@ -682,7 +974,7 @@
     }
   }
   async function checkRoute() {
-    if (!state.on || pageKey() === state.key) return;
+    if (!state.on || state.snapshot || pageKey() === state.key) return;
     if (typedText()) return; // finish (or cancel) the comment first; it stays on this page
     state.draft = null; state.openId = null; state.confirmDelete = null;
     await load();
@@ -697,11 +989,30 @@
     notePasswords();
   });
 
-  async function toggle() {
+  function unlockScroll() {
+    state.unlockedScroll = [];
+    for (const el of [document.documentElement, document.body]) {
+      if (el && getComputedStyle(el).overflowY === 'hidden') {
+        state.unlockedScroll.push([el, el.style.getPropertyValue('overflow-y'), el.style.getPropertyPriority('overflow-y')]);
+        el.style.setProperty('overflow-y', 'auto', 'important');
+      }
+    }
+  }
+  function restoreScroll() {
+    for (const [el, val, pri] of state.unlockedScroll) {
+      if (val) el.style.setProperty('overflow-y', val, pri);
+      else el.style.removeProperty('overflow-y');
+    }
+    state.unlockedScroll = [];
+  }
+
+  async function toggle(opts = {}) {
     if (state.busy) return;
+    if (opts && opts.autoSnapshot && state.on) return;
     state.busy = true;
     try {
       if (state.on) {
+        const wasSnap = !!state.snapshot;
         state.on = false; state.mode = false; state.draft = null; state.openId = null; state.confirmDelete = null;
         if (host.hidePopover) { try { host.hidePopover(); } catch {} }
         host.remove();
@@ -712,7 +1023,34 @@
         removeEventListener('popstate', checkRoute);
         removeEventListener('hashchange', checkRoute);
         for (const t of ISOLATE) removeEventListener(t, isolate, true);
+        if (wasSnap) {
+          restoreScroll();
+          state.snapshot = null;
+          state.snapBucketKey = null;
+          state.tombstones = {};
+          document.dispatchEvent(new CustomEvent('pagepin:ext-detach'));
+        }
         return;
+      }
+      const snapMeta = readSnapshotMeta();
+      if (snapMeta && snapMeta.legacyV1) {
+        if (!(opts && opts.autoSnapshot)) {
+          if (!host) mount();
+          attach();
+          const t = toast('This snapshot was exported with an older version of PagePin and is read-only', 4000);
+          setTimeout(() => { t.remove(); if (!state.on && host.parentNode) { if (host.hidePopover) { try { host.hidePopover(); } catch {} } host.remove(); } }, 4100);
+        }
+        return;
+      }
+      let prevOpenId = null;
+      if (snapMeta) {
+        const vh = document.querySelector('[data-pp-viewer-host="pins"]');
+        prevOpenId = (vh && vh.getAttribute('data-pp-open-id')) || null;
+        state.snapshot = snapMeta;
+        document.dispatchEvent(new CustomEvent('pagepin:ext-attach'));
+        unlockScroll();
+      } else {
+        state.snapshot = null;
       }
       await load();
       if (!host) mount();
@@ -731,7 +1069,14 @@
       addEventListener('popstate', checkRoute);
       addEventListener('hashchange', checkRoute);
       for (const t of ISOLATE) addEventListener(t, isolate, true);
-      state.mode = state.comments.length === 0; // first visit: start ready to drop a pin
+      if (state.snapshot) {
+        state.mode = false;
+        state.panel = !(window.matchMedia && matchMedia('(max-width: 599px)').matches);
+        state.openId = prevOpenId && byId(prevOpenId) ? prevOpenId : null;
+        state.focusPop = !!state.openId;
+      } else {
+        state.mode = state.comments.length === 0; // first visit: start ready to drop a pin
+      }
       render();
       if (state.mode) toast('Click anywhere to leave a comment · C toggles comment mode');
     } finally {
@@ -750,14 +1095,24 @@
     const d = new Date(), p = (n) => String(n).padStart(2, '0');
     return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`;
   }
+  function exportFilename() {
+    if (state.snapshot) {
+      let hostName = 'page';
+      try { hostName = new URL(state.snapshot.url).hostname || 'page'; } catch {}
+      return `pagepin-${hostName.replace(/[^a-z0-9.-]/gi, '_')}-r${state.snapshot.revision + 1}-${localStamp()}.html`;
+    }
+    return `pagepin-${(location.hostname || 'page').replace(/[^a-z0-9.-]/gi, '_')}-${localStamp()}.html`;
+  }
 
   async function exportHtml() {
     if (state.exporting) return;
     state.exporting = true;
     const t = toast('Building snapshot…', 0);
+    const hadUnlocked = state.unlockedScroll.length > 0;
     try {
+      if (hadUnlocked) restoreScroll();
       const { html, dropped } = await snapshot();
-      const filename = `pagepin-${(location.hostname || 'page').replace(/[^a-z0-9.-]/gi, '_')}-${localStamp()}.html`;
+      const filename = exportFilename();
       const res = await deliver(html, filename);
       t.remove();
       if (!res || res.error) throw new Error(res ? res.error : 'no response from extension');
@@ -771,6 +1126,7 @@
       t.remove();
       toast('Export failed: ' + (e && e.message || e), 6000);
     } finally {
+      if (hadUnlocked && state.on && state.snapshot) unlockScroll();
       state.exporting = false;
     }
   }
@@ -780,11 +1136,27 @@
     return r.hash;
   }
   function snapshot() {
+    const realAuthor = exportAuthorName();
+    const prepared = state.comments.map(({ page, ...c }) => {
+      if (state.snapshot) return c;
+      const author = (!c.authorId || !c.author || c.author === 'Me') ? realAuthor : c.author;
+      const authorId = c.authorId || state.userId;
+      const replies = (c.replies || []).map((r, idx) => ({
+        ...r,
+        id: r.id || `r_${c.id}_${idx}`,
+        author: (!r.authorId || !r.author || r.author === 'Me') ? realAuthor : r.author,
+        authorId: r.authorId || state.userId,
+      }));
+      return { ...c, author, authorId, replies };
+    });
     return globalThis.__pagepin.buildSnapshot({
-      comments: state.comments.map(({ page, ...c }) => c),
+      comments: prepared,
       resolveAnchorEl, hostIds: [HOST_ID], uiCss: CSS_ALL,
       viewerSrc: globalThis.__pagepinViewer.toString(), pageUrl: pageUrlForExport(), sha256,
       wasPassword: (el) => everPassword.has(el) || !!(globalThis.__pagepinEverPassword && globalThis.__pagepinEverPassword.has(el)),
+      sourceSnapshot: state.snapshot,
+      updatedBy: realAuthor,
+      tombstones: state.tombstones,
     });
   }
   // Stream the file in chunks to the extension's offscreen document (runtime messages cap at
