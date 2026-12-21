@@ -70,8 +70,9 @@
   border-radius:8px; background:var(--surface); color:var(--ink); font:13px/1.45 ui-sans-serif, system-ui, sans-serif; white-space:pre-wrap; overflow:auto; }
 .compose textarea:focus { border-color:var(--accent); box-shadow:0 0 0 3px rgba(91,75,255,.2); }
 .row { display:flex; justify-content:space-between; align-items:center; gap:8px; }
-.hint { color:var(--muted); font-size:11px; }
-.btn { all:unset; padding:6px 12px; border-radius:7px; background:var(--accent); color:#fff; font-weight:600; cursor:pointer; font-size:12px; }
+.hint { color:var(--muted); font-size:11px; min-width:0; }
+.actions { display:inline-flex; align-items:center; gap:4px; flex:none; white-space:nowrap; }
+.btn { all:unset; flex:none; white-space:nowrap; padding:6px 12px; border-radius:7px; background:var(--accent); color:#fff; font-weight:600; cursor:pointer; font-size:12px; }
 .btn:disabled { opacity:.4; cursor:default; }
 .btn.ghost { background:transparent; color:var(--muted); }
 .btn:focus-visible { outline:2px solid #ffbf00; }
@@ -111,6 +112,12 @@
 .confirm { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:8px 10px 8px 14px; background:#fff1f1; color:#a11; border-bottom:1px solid var(--line); font-size:12px; font-weight:600; }
 @media (prefers-color-scheme: dark) { .confirm { background:#3a1d1f; color:#ffb4b4; } }
 .btn.danger { background:#d92d20; }
+.who .name { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.who .time { flex:none; white-space:nowrap; }
+.ib.sm { width:24px; height:24px; margin-left:auto; flex:none; }
+.ib.sm svg { width:14px; height:14px; }
+.confirm.reply-confirm { margin:8px -14px -12px; padding:8px 10px 8px 14px; border-top:1px solid var(--line); border-bottom:0; }
+.msg:last-of-type .confirm.reply-confirm { border-bottom:1px solid var(--line); }
 .panel .sub.warn { color:#b54708; margin-top:4px; }
 @media (prefers-color-scheme: dark) { .panel .sub.warn { color:#fdb022; } }
 .src { color:var(--accent); text-decoration:none; }
@@ -123,8 +130,8 @@
   const state = {
     on: false, busy: false, mode: false, panel: false, showResolved: true,
     key: null, comments: [], author: '', userId: null,
-    snapshot: null, snapBucketKey: null, tombstones: {}, unlockedScroll: [],
-    openId: null, draft: null, confirmDelete: null, focusPop: false,
+    snapshot: null, snapBucketKey: null, tombstones: Object.create(null), unlockedScroll: [],
+    openId: null, draft: null, confirmDelete: null, confirmDeleteReply: null, focusPop: false,
   };
 
   const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -136,6 +143,24 @@
   };
   const exportAuthorName = () => (state.author || '').trim() || 'Anonymous';
   const canDeleteComment = (c) => !state.snapshot || !!(c && c.authorId && state.userId && c.authorId === state.userId);
+  const canDeleteReply = (r) => !!(r && ((r.authorId && state.userId && r.authorId === state.userId) || (!state.snapshot && !r.authorId)));
+  const replyTombKey = (cid, rid) => 'r:' + cid + ':' + rid;
+  const assignReplyIds = (cid, replies) => {
+    const used = new Set();
+    for (const r of replies) if (r && r.id) used.add(String(r.id));
+    return replies.map((r, i) => {
+      if (!r) return r;
+      if (r.id) return { ...r, id: String(r.id) };
+      let id = `r_${cid}_${i}`, n = 1;
+      while (used.has(id)) id = `r_${cid}_${i}_${++n}`;
+      used.add(id);
+      return { ...r, id };
+    });
+  };
+  const ensureReplyIds = (c) => {
+    if (c && Array.isArray(c.replies)) c.replies = assignReplyIds(c.id, c.replies);
+    return c;
+  };
   const ago = (t) => {
     const s = Math.round((Date.now() - t) / 1000);
     if (s < 60) return 'just now';
@@ -171,7 +196,7 @@
       || !Array.isArray(raw.comments) || raw.comments.length > 10000) {
       return { legacyV1: true };
     }
-    const tombstones = {};
+    const tombstones = Object.create(null);
     if (raw.tombstones && typeof raw.tombstones === 'object' && !Array.isArray(raw.tombstones)) {
       for (const [k, v] of Object.entries(raw.tombstones)) {
         const ts = Number(v);
@@ -192,13 +217,13 @@
       anchor: c.anchor && typeof c.anchor === 'object'
         ? { rx: Number(c.anchor.rx) || 0, ry: Number(c.anchor.ry) || 0, x: Number(c.anchor.x) || 0, y: Number(c.anchor.y) || 0 }
         : { rx: 0, ry: 0, x: 0, y: 0 },
-      replies: Array.isArray(c.replies) ? c.replies.filter((r) => r && typeof r === 'object').map((r, i) => ({
-        id: r.id ? String(r.id) : `r_${c.id}_${i}`,
+      replies: Array.isArray(c.replies) ? assignReplyIds(String(c.id), c.replies.filter((r) => r && typeof r === 'object').map((r) => ({
+        id: r.id ? String(r.id) : '',
         text: String(r.text || ''),
         author: String(r.author || 'Anonymous'),
         authorId: r.authorId ? String(r.authorId) : null,
         createdAt: Number(r.createdAt) || 0,
-      })) : [],
+      }))) : [],
     }));
     const vp = raw.viewport && typeof raw.viewport === 'object'
       ? { w: Number(raw.viewport.w) || innerWidth, h: Number(raw.viewport.h) || innerHeight }
@@ -233,7 +258,7 @@
 
   function mergeSnapshot(meta, allStorage) {
     const sp = snapPrefix();
-    const tombstones = { ...(meta.tombstones || {}) };
+    const tombstones = Object.assign(Object.create(null), meta.tombstones || null);
     const roots = new Map();
     const repliesByComment = new Map();
     const resByComment = new Map();
@@ -255,9 +280,8 @@
         resolvedBy: c.resolvedBy || null,
         resolvedById: c.resolvedById || null,
       });
-      for (let i = 0; i < (c.replies || []).length; i++) {
-        const r = c.replies[i];
-        addReply(c.id, { ...r, id: r.id || `r_${c.id}_${i}` });
+      for (const r of assignReplyIds(c.id, c.replies || [])) {
+        addReply(c.id, r);
       }
     }
 
@@ -267,7 +291,7 @@
       if (rest.startsWith('t:')) {
         const id = rest.slice(2);
         const ts = Number(v) || 0;
-        if (id && ts > (tombstones[id] || 0)) tombstones[id] = ts;
+        if (id && ts > (Object.hasOwn(tombstones, id) ? tombstones[id] : 0)) tombstones[id] = ts;
       } else if (rest.startsWith('c:') && v && typeof v === 'object' && v.id) {
         roots.set(v.id, v);
       } else if (rest.startsWith('r:') && v && typeof v === 'object' && v.id) {
@@ -282,13 +306,14 @@
 
     const merged = [];
     for (const [id, root] of roots) {
-      if (tombstones[id] && tombstones[id] >= (Number(root.createdAt) || 0)) continue;
+      if (Object.hasOwn(tombstones, id) && tombstones[id] >= (Number(root.createdAt) || 0)) continue;
       const res = resByComment.get(id) || { resolved: false, resolvedAt: null, resolvedBy: null, resolvedById: null };
       const rMap = repliesByComment.get(id);
       const replies = [];
       if (rMap) {
         for (const r of rMap.values()) {
-          if (tombstones[r.id] && tombstones[r.id] >= (Number(r.createdAt) || 0)) continue;
+          const tk = replyTombKey(id, r.id);
+          if (Object.hasOwn(tombstones, tk) && tombstones[tk] >= (Number(r.createdAt) || 0)) continue;
           replies.push(r);
         }
         replies.sort((a, b) => (Number(a.createdAt) || 0) - (Number(b.createdAt) || 0) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
@@ -341,7 +366,7 @@
       return;
     }
     state.snapBucketKey = null;
-    state.tombstones = {};
+    state.tombstones = Object.create(null);
     state.key = pageKey();
     // Migrate the v0.1/0.2 format (one array per page) for this origin, each filed under the
     // page its own URL maps to.
@@ -359,7 +384,7 @@
     }
     state.comments = Object.entries(all)
       .filter(([k, v]) => k.startsWith(PREFIX) && v && v.page === state.key)
-      .map(([, v]) => v)
+      .map(([, v]) => ensureReplyIds(v))
       .sort((a, b) => a.n - b.n || a.createdAt - b.createdAt);
   }
   // Deletes leave a tombstone so a concurrent resolve/reply in another tab can't resurrect it.
@@ -396,7 +421,14 @@
           const merged = mergeSnapshot(state.snapshot, all);
           state.comments = merged.comments;
           state.tombstones = merged.tombstones;
-          if (state.openId && !byId(state.openId)) state.openId = null;
+          if (state.openId && !byId(state.openId)) {
+            state.openId = null;
+            state.confirmDelete = null;
+            state.confirmDeleteReply = null;
+          } else if (state.confirmDeleteReply) {
+            const oc = state.openId && byId(state.openId);
+            if (!oc || !(oc.replies || []).some((r) => r.id === state.confirmDeleteReply)) state.confirmDeleteReply = null;
+          }
           render();
         }).catch(() => {});
         return;
@@ -408,22 +440,34 @@
       if (k.startsWith(TOMB) && ch.newValue) {
         const id = k.slice(TOMB.length);
         const i = state.comments.findIndex((c) => c.id === id);
-        if (i >= 0) { state.comments.splice(i, 1); if (state.openId === id) state.openId = null; dirty = true; }
+        if (i >= 0) {
+          state.comments.splice(i, 1);
+          if (state.openId === id) { state.openId = null; state.confirmDelete = null; state.confirmDeleteReply = null; }
+          dirty = true;
+        }
         continue;
       }
       if (!k.startsWith(PREFIX)) continue;
       const id = k.slice(PREFIX.length);
       const i = state.comments.findIndex((c) => c.id === id);
       if (ch.newValue && ch.newValue.page === state.key && !deletedHere.has(id)) {
-        if (i >= 0) state.comments[i] = ch.newValue; else state.comments.push(ch.newValue);
+        const next = ensureReplyIds(ch.newValue);
+        if (i >= 0) state.comments[i] = next; else state.comments.push(next);
         dirty = true;
       } else if (!ch.newValue && i >= 0) {
         state.comments.splice(i, 1);
-        if (state.openId === id) state.openId = null;
+        if (state.openId === id) { state.openId = null; state.confirmDelete = null; state.confirmDeleteReply = null; }
         dirty = true;
       }
     }
-    if (dirty) { state.comments.sort((a, b) => a.n - b.n || a.createdAt - b.createdAt); render(); }
+    if (dirty) {
+      if (state.confirmDeleteReply) {
+        const oc = state.openId && byId(state.openId);
+        if (!oc || !(oc.replies || []).some((r) => r.id === state.confirmDeleteReply)) state.confirmDeleteReply = null;
+      }
+      state.comments.sort((a, b) => a.n - b.n || a.createdAt - b.createdAt);
+      render();
+    }
   });
 
   // ---------- anchoring ----------
@@ -598,7 +642,13 @@
     if (!state.on) return;
     // Keep anything typed across re-renders.
     const draftTa = q('textarea[data-field="draft"]'), replyTa = q('textarea[data-field="reply"]');
-    const keep = { draft: draftTa && draftTa.value, reply: replyTa && replyTa.value, replyFor: state.openId };
+    const prevPop = q('.pop');
+    const keep = {
+      draft: draftTa && draftTa.value,
+      reply: replyTa && replyTa.value,
+      replyFor: state.openId,
+      popScroll: prevPop && prevPop.dataset.id === state.openId ? prevPop.scrollTop : 0,
+    };
     const active = root.activeElement;
     const activeField = active && active.dataset && active.dataset.field;
     renderLayer();
@@ -625,6 +675,8 @@
     }
     ui.pins.innerHTML = html.join('') + popHtml();
     fitPop();
+    const newPop = ui.pins.querySelector('.pop');
+    if (newPop && keep.popScroll && newPop.dataset.id === state.openId) newPop.scrollTop = keep.popScroll;
     const draft = ui.pins.querySelector('textarea[data-field="draft"]');
     const reply = ui.pins.querySelector('textarea[data-field="reply"]');
     if (draft && keep.draft) { draft.value = keep.draft; ui.pins.querySelector('[data-act="post"]').disabled = !keep.draft.trim(); }
@@ -651,18 +703,30 @@
       return `<div class="pop" style="left:${pos.left}px;top:${pos.top}px" role="dialog" aria-label="New comment">
         <div class="compose"><textarea data-field="draft" placeholder="Add a comment…" aria-label="Comment text"></textarea>
         <div class="row"><span class="hint">⌘/Ctrl+Enter to post · Esc to cancel</span>
-        <span><button class="btn ghost" data-act="cancel-draft">Cancel</button> <button class="btn" data-act="post" disabled>Post</button></span></div></div></div>`;
+        <span class="actions"><button class="btn ghost" data-act="cancel-draft">Cancel</button><button class="btn" data-act="post" disabled>Post</button></span></div></div></div>`;
     }
     const c = state.openId && byId(state.openId);
     if (!c) return '';
     const pos = popPos(pinPos(c.anchor, c.id));
-    const msgs = [c, ...(c.replies || [])].map((m) => `<div class="msg"><div class="who"><span class="av">${esc(initials(displayAuthor(m)))}</span>
-      <span class="name">${esc(displayAuthor(m))}</span><span class="time">${ago(m.createdAt)}</span></div><div class="body">${esc(m.text)}</div></div>`).join('');
+    const rootMsg = `<div class="msg"><div class="who"><span class="av">${esc(initials(displayAuthor(c)))}</span>
+      <span class="name">${esc(displayAuthor(c))}</span><span class="time">${ago(c.createdAt)}</span></div><div class="body">${esc(c.text)}</div></div>`;
+    const replyMsgs = (c.replies || []).map((r) => {
+      const allowReplyDel = canDeleteReply(r);
+      const rDelBtn = allowReplyDel
+        ? `<button class="ib sm" data-act="delete-reply" data-rid="${esc(r.id)}" title="Delete reply" aria-label="Delete reply">${ICON.trash}</button>`
+        : '';
+      const rConfirm = allowReplyDel && state.confirmDeleteReply === r.id
+        ? `<div class="confirm reply-confirm" role="alert">Delete this reply?<span class="actions"><button class="btn ghost" data-act="cancel-delete-reply">Cancel</button><button class="btn danger" data-act="confirm-delete-reply" data-rid="${esc(r.id)}">Delete</button></span></div>`
+        : '';
+      return `<div class="msg" data-rid="${esc(r.id)}"><div class="who"><span class="av">${esc(initials(displayAuthor(r)))}</span>
+        <span class="name">${esc(displayAuthor(r))}</span><span class="time">${ago(r.createdAt)}</span>${rDelBtn}</div><div class="body">${esc(r.text)}</div>${rConfirm}</div>`;
+    }).join('');
+    const msgs = rootMsg + replyMsgs;
     const allowDel = canDeleteComment(c);
     const confirm = allowDel && state.confirmDelete === c.id
-      ? `<div class="confirm" role="alert">Delete this thread?<span><button class="btn ghost" data-act="cancel-delete">Cancel</button> <button class="btn danger" data-act="confirm-delete">Delete</button></span></div>` : '';
+      ? `<div class="confirm" role="alert">Delete this thread?<span class="actions"><button class="btn ghost" data-act="cancel-delete">Cancel</button><button class="btn danger" data-act="confirm-delete">Delete</button></span></div>` : '';
     const delBtn = allowDel ? `<button class="ib" data-act="delete" title="Delete thread" aria-label="Delete thread">${ICON.trash}</button>` : '';
-    return `<div class="pop" style="left:${pos.left}px;top:${pos.top}px" role="dialog" aria-label="Comment ${Number(c.n)}">
+    return `<div class="pop" data-id="${esc(c.id)}" style="left:${pos.left}px;top:${pos.top}px" role="dialog" aria-label="Comment ${Number(c.n)}">
       <div class="head"><span class="t">#${Number(c.n)}${c.resolved ? ' · Resolved' : ''}</span><span class="icons">
       <button class="ib${c.resolved ? ' on' : ''}" data-act="resolve" title="${c.resolved ? 'Reopen' : 'Resolve'}" aria-label="${c.resolved ? 'Reopen' : 'Resolve'}">${ICON.check}</button>
       ${delBtn}
@@ -719,7 +783,7 @@
   const typedText = () => [q('textarea[data-field="draft"]'), q('textarea[data-field="reply"]')].some((t) => t && t.value.trim());
   const okToDiscard = () => !typedText() || confirm('Discard what you typed?');
 
-  function setMode(v) { if (v && !okToDiscard()) return; state.mode = v; if (v) { state.openId = null; state.draft = null; } render(); }
+  function setMode(v) { if (v && !okToDiscard()) return; state.mode = v; if (v) { state.openId = null; state.draft = null; state.confirmDelete = null; state.confirmDeleteReply = null; } render(); }
 
   async function post() {
     const ta = q('textarea[data-field="draft"]');
@@ -761,7 +825,7 @@
 
   function closePop() {
     const id = state.openId;
-    state.openId = null; state.draft = null; state.confirmDelete = null;
+    state.openId = null; state.draft = null; state.confirmDelete = null; state.confirmDeleteReply = null;
     render();
     if (id) root.querySelector(`.pin[data-id="${CSS.escape(id)}"]`)?.focus({ preventScroll: true });
   }
@@ -775,21 +839,21 @@
         e.preventDefault();
         if (!okToDiscard()) return;
         state.draft = { anchor: makeAnchor(e.clientX, e.clientY) };
-        state.openId = null; state.focusPop = true;
+        state.openId = null; state.confirmDelete = null; state.confirmDeleteReply = null; state.focusPop = true;
         render();
         break;
       case 'post': post(); break;
       case 'cancel-draft': state.draft = null; render(); break;
       case 'open':
         if (state.openId !== id && !okToDiscard()) return;
-        state.draft = null; state.confirmDelete = null;
+        state.draft = null; state.confirmDelete = null; state.confirmDeleteReply = null;
         state.openId = state.openId === id ? null : id;
         state.focusPop = !!state.openId;
         render();
         break;
       case 'focus': {
         if (state.openId !== id && !okToDiscard()) return;
-        state.draft = null; state.openId = id; state.confirmDelete = null;
+        state.draft = null; state.openId = id; state.confirmDelete = null; state.confirmDeleteReply = null;
         render();
         // Pins live in a fixed top-layer host, so scrolling the pin itself moves nothing: scroll
         // its anchor (or, with the anchor gone, the saved document position) into view.
@@ -816,7 +880,7 @@
       }
       case 'delete': {
         const c = byId(state.openId);
-        if (c && canDeleteComment(c)) { state.confirmDelete = state.openId; render(); }
+        if (c && canDeleteComment(c)) { state.confirmDelete = state.openId; state.confirmDeleteReply = null; render(); }
         break;
       }
       case 'cancel-delete': state.confirmDelete = null; render(); break;
@@ -824,7 +888,7 @@
         const c = byId(state.confirmDelete);
         if (c && canDeleteComment(c)) {
           state.comments = state.comments.filter((x) => x.id !== c.id);
-          state.openId = null; state.confirmDelete = null;
+          state.openId = null; state.confirmDelete = null; state.confirmDeleteReply = null;
           deletedHere.add(c.id);
           render();
           if (state.snapshot) {
@@ -839,6 +903,44 @@
               await chrome.storage.local.remove(delKeys);
             }).catch(() => {});
           } else removeOne(c.id);
+        }
+        break;
+      }
+      case 'delete-reply': {
+        const c = byId(state.openId);
+        const rid = t.dataset.rid;
+        const r = c && (c.replies || []).find((x) => x.id === rid);
+        if (r && canDeleteReply(r)) {
+          state.confirmDelete = null;
+          state.confirmDeleteReply = rid;
+          render();
+        }
+        break;
+      }
+      case 'cancel-delete-reply':
+        state.confirmDeleteReply = null;
+        render();
+        break;
+      case 'confirm-delete-reply': {
+        const c = byId(state.openId);
+        const rid = t.dataset.rid;
+        const r = c && state.confirmDeleteReply === rid && (c.replies || []).find((x) => x.id === rid);
+        if (c && r && canDeleteReply(r)) {
+          c.replies = (c.replies || []).filter((x) => x.id !== rid);
+          state.confirmDeleteReply = null;
+          render();
+          if (state.snapshot) {
+            const tk = replyTombKey(c.id, r.id);
+            const prevTomb = Object.hasOwn(state.tombstones, tk) ? state.tombstones[tk] : 0;
+            const ts = Math.max(Date.now(), (Number(r.createdAt) || 0) + 1, (Number(prevTomb) || 0) + 1);
+            state.tombstones[tk] = ts;
+            const sp = snapPrefix();
+            chrome.storage.local.set({ [sp + 't:' + tk]: ts })
+              .then(() => chrome.storage.local.remove(sp + 'r:' + c.id + ':' + r.id))
+              .catch(() => {});
+          } else {
+            saveOne(c);
+          }
         }
         break;
       }
@@ -948,7 +1050,7 @@
       e.preventDefault(); e.stopImmediatePropagation(); setMode(!state.mode);
     } else if (e.key === 'Escape' && (state.mode || state.draft || state.openId)) {
       if (!okToDiscard()) return;
-      state.draft = null; state.openId = null; state.mode = false; render();
+      state.draft = null; state.openId = null; state.confirmDelete = null; state.confirmDeleteReply = null; state.mode = false; render();
     }
   }
 
@@ -976,7 +1078,7 @@
   async function checkRoute() {
     if (!state.on || state.snapshot || pageKey() === state.key) return;
     if (typedText()) return; // finish (or cancel) the comment first; it stays on this page
-    state.draft = null; state.openId = null; state.confirmDelete = null;
+    state.draft = null; state.openId = null; state.confirmDelete = null; state.confirmDeleteReply = null;
     await load();
     render();
   }
@@ -1013,7 +1115,7 @@
     try {
       if (state.on) {
         const wasSnap = !!state.snapshot;
-        state.on = false; state.mode = false; state.draft = null; state.openId = null; state.confirmDelete = null;
+        state.on = false; state.mode = false; state.draft = null; state.openId = null; state.confirmDelete = null; state.confirmDeleteReply = null;
         if (host.hidePopover) { try { host.hidePopover(); } catch {} }
         host.remove();
         ro.disconnect(); clearInterval(tick); clearInterval(modalTick); pwObserver.disconnect();
@@ -1027,7 +1129,7 @@
           restoreScroll();
           state.snapshot = null;
           state.snapBucketKey = null;
-          state.tombstones = {};
+          state.tombstones = Object.create(null);
           document.dispatchEvent(new CustomEvent('pagepin:ext-detach'));
         }
         return;

@@ -90,14 +90,14 @@ One stack everywhere: `ui-sans-serif, system-ui, -apple-system, "Segoe UI", Robo
 |---|---|---|
 | Pin | `.pin` | 30×30 teardrop with a 2px white border, numbered. States: `.active` and hover (scaled), `.resolved` (grey), `.draft` (white with an accent border), `:focus-visible` (3px amber ring). |
 | Popover | `.pop` | 300px wide, `--surface`, 12px radius. Header `.head` (label + `.icons`), then `.msg` rows (`.who` with `.av`, `.name`, `.time`, then `.body`), then `.compose` in the live UI. It scrolls inside, with `overscroll-behavior: contain`. |
-| Icon button | `.ib` | 28×28, 6px radius, muted. Hover: `--line` background. `.on` turns it accent. 16px SVG. |
+| Icon button | `.ib` | 28×28, 6px radius, muted. Hover: `--line` background. `.on` turns it accent. 16px SVG. `.ib.sm` (24×24, 14px SVG) is used for per-reply delete in the live UI. |
 | Button | `.btn` | Accent fill, 12px/600. `.ghost` (transparent, muted), `.danger` (red), `:disabled` (opacity .4). |
 | Textarea | `.compose textarea` | 60–200px tall, `--line` border; on focus, accent border plus a 3px accent ring at 20%. |
 | Toolbar | `.bar` | Live UI only. Dark chrome, bottom centre. Buttons with `aria-pressed`, `.primary` (white), `.sep`, `.count`, `.kbd`. |
 | Panel | `.panel` | 320px side sheet, top right. `header` (h2, settings gear in live UI, `.sub`, `.tools` checkboxes), then `.list` of `.item` (`.num`, `.body`, `.meta`, viewer `.reply`), or `.empty`. The viewer variant is `min(320px, 100vw - 32px)` wide and adds `.badge`, `.src` link, `.warn`, and `.foot` (on `file://` URLs). |
 | Viewer pill | `.open-btn` | Viewer only, top right, dark chrome, 16px inline SVG chat icon + "N comments". Shown when the panel is collapsed; collapsed by default under 600px. An open popover is kept below it. |
 | Toast | `.toast` | Live UI only, `role="status"`, dark chrome, above the toolbar. |
-| Delete confirm | `.confirm` | Live UI only, red strip at the top of a popover. |
+| Delete confirm | `.confirm` | Live UI only, red strip at the top of a popover (thread delete) or inline inside a reply row (`.confirm.reply-confirm`). |
 
 ## States to cover
 

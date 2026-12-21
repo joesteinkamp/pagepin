@@ -56,6 +56,14 @@ const check = (name, ok, extra = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  
     // Comment 1 on the headline
     const h1 = await page.locator('h1.title').boundingBox();
     await page.mouse.click(h1.x + 40, h1.y + 10);
+    const popBox = await host.locator('.pop').boundingBox();
+    const cancelBox = await host.locator('[data-act="cancel-draft"]').boundingBox();
+    const postBox = await host.locator('[data-act="post"]').boundingBox();
+    check(
+      'draft Cancel and Post buttons stay on one row inside popover',
+      Math.abs(cancelBox.y - postBox.y) < 2 && cancelBox.x + cancelBox.width <= postBox.x + 1 && postBox.x + postBox.width <= popBox.x + popBox.width,
+      JSON.stringify({ cancel: cancelBox, post: postBox, pop: popBox })
+    );
     await host.locator('textarea[data-field="draft"]').fill('Headline is too loose — tighten tracking');
     await host.locator('textarea[data-field="draft"]').press('Control+Enter');
     check('comment 1 posted', await host.locator('.pin[data-id]').count() === 1);
@@ -73,6 +81,17 @@ const check = (name, ok, extra = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  
     await host.locator('.pin[data-id]').first().click();
     await host.locator('textarea[data-field="reply"]').fill('Agreed, will fix');
     await host.locator('[data-act="reply"]').click();
+    await host.locator('textarea[data-field="reply"]').fill('Temporary typo');
+    await host.locator('[data-act="reply"]').click();
+    check('own replies show delete-reply buttons (not root)', await host.locator('.pop [data-act="delete-reply"]').count() === 2 && await host.locator('.pop .msg').first().locator('[data-act="delete-reply"]').count() === 0);
+    await host.locator('.pop [data-act="delete-reply"]').nth(1).click();
+    check('delete-reply asks inline before deleting', await host.locator('.pop [data-act="confirm-delete-reply"]').count() === 1);
+    await host.locator('.pop [data-act="cancel-delete-reply"]').click();
+    check('cancel-delete-reply keeps reply', (await host.locator('.pop .body').allInnerTexts()).includes('Temporary typo'));
+    await host.locator('.pop [data-act="delete-reply"]').nth(1).click();
+    await host.locator('.pop [data-act="confirm-delete-reply"]').click();
+    const afterDelReplies = await host.locator('.pop .body').allInnerTexts();
+    check('confirm-delete-reply removes only targeted reply', !afterDelReplies.includes('Temporary typo') && afterDelReplies.includes('Agreed, will fix'), JSON.stringify(afterDelReplies));
     await host.locator('[data-act="resolve"]').click();
     check('reply + resolve shows resolved pin', await host.locator('.pin.resolved').count() === 1);
 
@@ -130,7 +149,8 @@ const check = (name, ok, extra = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  
     const vhost = vhosts.nth(0), vfloat = vhosts.nth(1);
     await vhost.locator('.pin').first().waitFor();
     check('viewer shows 2 pins', await vhost.locator('.pin').count() === 2);
-    check('viewer panel lists replies', (await vfloat.locator('.item').first().innerText()).includes('Agreed, will fix'));
+    const firstItemText = await vfloat.locator('.item').first().innerText();
+    check('viewer panel lists replies', firstItemText.includes('Agreed, will fix') && !firstItemText.includes('Temporary typo'), firstItemText);
     check('viewer escapes comment text', (await vfloat.locator('.item').nth(1).innerText()).includes('<real> photo & check "quotes"'));
     const vh1 = await view.locator('h1.title').boundingBox();
     const vpin = await vhost.locator('.pin').first().boundingBox();

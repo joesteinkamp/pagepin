@@ -26,7 +26,7 @@ your own comments and replies still display as **Me** to you (matched by a rando
 
 When a teammate with PagePin installed opens a v2 exported snapshot, PagePin detects the snapshot
 and automatically switches into reply mode (toggleable in Settings). They can reply to threads,
-resolve or reopen them, add new comment pins, delete their own threads, and click **Export updated
+resolve or reopen them, add new comment pins, delete their own threads or replies, and click **Export updated
 HTML** to download revision `r2`, `r3`, and so on. On downloaded `file://` exports, Chrome requires
 enabling **Allow access to file URLs** in `chrome://extensions` for automatic reply mode; otherwise
 the standalone read-only viewer runs and shows a hint in the panel footer.
