@@ -152,6 +152,20 @@ async function launchProfile() {
     await bp.locator('#pagepin-root [data-act="reply"]').click();
     await bp.waitForTimeout(200);
     check('Bob sees own reply as "Me"', (await bp.locator('#pagepin-root .pop .name').nth(1).innerText()) === 'Me');
+    check('Bob sees delete-reply on own reply only (not Alice root)', await bp.locator('#pagepin-root .pop [data-act="delete-reply"]').count() === 1 && await bp.locator('#pagepin-root .pop .msg').first().locator('[data-act="delete-reply"]').count() === 0);
+
+    await bp.locator('#pagepin-root textarea[data-field="reply"]').fill('Bob temp reply');
+    await bp.locator('#pagepin-root [data-act="reply"]').click();
+    await bp.waitForTimeout(150);
+    check('Bob sees 2 delete-reply buttons after second reply', await bp.locator('#pagepin-root .pop [data-act="delete-reply"]').count() === 2);
+    await bp.locator('#pagepin-root .pop [data-act="delete-reply"]').nth(1).click();
+    await bp.locator('#pagepin-root .pop [data-act="cancel-delete-reply"]').click();
+    check('cancel-delete-reply keeps Bob temp reply', (await bp.locator('#pagepin-root .pop .body').allInnerTexts()).includes('Bob temp reply'));
+    await bp.locator('#pagepin-root .pop [data-act="delete-reply"]').nth(1).click();
+    await bp.locator('#pagepin-root .pop [data-act="confirm-delete-reply"]').click();
+    await bp.waitForTimeout(200);
+    const bobAfterDel = await bp.locator('#pagepin-root .pop .body').allInnerTexts();
+    check('confirm-delete-reply removes Bob temp reply and keeps Bob reply 1', !bobAfterDel.includes('Bob temp reply') && bobAfterDel.includes('Bob reply 1'), JSON.stringify(bobAfterDel));
 
     // Bob resolves comment #1
     await bp.locator('#pagepin-root [data-act="resolve"]').click();
@@ -181,8 +195,30 @@ async function launchProfile() {
     const msgsB = await bp2.locator('#pagepin-root .pop .body').allInnerTexts();
     const resA = await bp.locator('#pagepin-root .pin.resolved').count();
     const resB = await bp2.locator('#pagepin-root .pin.resolved').count();
-    check('two-tab concurrency keeps all replies on both tabs', msgsA.includes('Bob reply 1') && msgsA.includes('From tab A') && msgsA.includes('From tab B') && msgsB.includes('From tab A') && msgsB.includes('From tab B'), JSON.stringify({ msgsA, msgsB }));
+    check('two-tab concurrency keeps all replies on both tabs', msgsA.includes('Bob reply 1') && msgsA.includes('From tab A') && msgsA.includes('From tab B') && msgsB.includes('From tab A') && msgsB.includes('From tab B') && !msgsB.includes('Bob temp reply'), JSON.stringify({ msgsA, msgsB }));
     check('two-tab concurrency converges on resolved state', resA === resB, `resA=${resA} resB=${resB}`);
+
+    // Concurrent reply delete in Tab A + reply add in Tab B
+    await bp.locator('#pagepin-root textarea[data-field="reply"]').fill('Race del reply');
+    await bp.locator('#pagepin-root [data-act="reply"]').click();
+    await bp2.locator('#pagepin-root .msg', { hasText: 'Race del reply' }).waitFor({ timeout: 5000 });
+    await bp.locator('#pagepin-root .msg', { hasText: 'Race del reply' }).locator('[data-act="delete-reply"]').click();
+    await Promise.all([
+      bp.locator('#pagepin-root .msg', { hasText: 'Race del reply' }).locator('[data-act="confirm-delete-reply"]').click(),
+      (async () => {
+        await bp2.locator('#pagepin-root textarea[data-field="reply"]').fill('Race add reply');
+        await bp2.locator('#pagepin-root [data-act="reply"]').click();
+      })(),
+    ]);
+    await bp.waitForTimeout(500);
+    await bp2.waitForTimeout(500);
+    const raceMsgsA = await bp.locator('#pagepin-root .pop .body').allInnerTexts();
+    const raceMsgsB = await bp2.locator('#pagepin-root .pop .body').allInnerTexts();
+    check('concurrent reply delete and add converge on both tabs', !raceMsgsA.includes('Race del reply') && !raceMsgsB.includes('Race del reply') && raceMsgsA.includes('Race add reply') && raceMsgsB.includes('Race add reply'), JSON.stringify({ raceMsgsA, raceMsgsB }));
+    // Clean up 'Race add reply' so r2 carries the expected 3 replies
+    await bp.locator('#pagepin-root .msg', { hasText: 'Race add reply' }).locator('[data-act="delete-reply"]').click();
+    await bp.locator('#pagepin-root .msg', { hasText: 'Race add reply' }).locator('[data-act="confirm-delete-reply"]').click();
+    await bp.waitForTimeout(250);
     await bp2.close();
 
     // Bob drops new comment #2
@@ -222,12 +258,43 @@ async function launchProfile() {
     await ap2.locator('#pagepin-root .pin[data-id]').first().click();
     const aliceR2Names1 = await ap2.locator('#pagepin-root .pop .name').allInnerTexts();
     check('Alice opens r2: own comment "Me" + Bob replies "Bob"', aliceR2Names1[0] === 'Me' && aliceR2Names1.slice(1).every((n) => n === 'Bob') && await ap2.locator('#pagepin-root .pop [data-act="delete"]').count() === 1, JSON.stringify(aliceR2Names1));
+    check('Alice cannot delete Bob replies on her own thread', await ap2.locator('#pagepin-root .pop [data-act="delete-reply"]').count() === 0);
     await ap2.locator('#pagepin-root .pin[data-id]').nth(1).click();
     check('Alice opens r2: Bob comment #2 shows "Bob" with delete hidden', (await ap2.locator('#pagepin-root .pop .name').first().innerText()) === 'Bob' && await ap2.locator('#pagepin-root .pop [data-act="delete"]').count() === 0);
+    await ap2.locator('#pagepin-root textarea[data-field="reply"]').fill('Alice reply on Bob thread');
+    await ap2.locator('#pagepin-root [data-act="reply"]').click();
+    await ap2.waitForTimeout(200);
+    check('Alice can see delete-reply on her own reply on Bob thread', await ap2.locator('#pagepin-root .pop [data-act="delete-reply"]').count() === 1);
+    await ap2.locator('#pagepin-root .pop [data-act="delete-reply"]').click();
+    await ap2.locator('#pagepin-root .pop [data-act="confirm-delete-reply"]').click();
+    await ap2.waitForTimeout(200);
+    check('Alice deletes own reply leaving Bob thread intact with 0 replies', await ap2.locator('#pagepin-root .pop .msg').count() === 1 && (await ap2.locator('#pagepin-root .pop .body').first().innerText()) === 'Bob new pin');
     await ap2.locator('#pagepin-root [data-act="quit"]').click();
     await ap2.waitForTimeout(300);
     check('closing PagePin restores standalone viewer cleanly', await ap2.locator('#pagepin-root').count() === 0 && await ap2.locator('[data-pp-viewer-host="pins"]').count() === 1 && await ap2.locator('[data-pp-viewer-host="float"]').count() === 1);
     await ap2.close();
+
+    // ---- 6b. Bob opens r2, deletes baked-in reply from r1, reloads, and exports r3 ----
+    const bp3 = await bob.ctx.newPage();
+    await bp3.goto('http://127.0.0.1:18912/r2.html');
+    await bp3.locator('#pagepin-root .bar').waitFor({ timeout: 10000 });
+    await bp3.locator('#pagepin-root .pin[data-id]').first().click();
+    check('Bob sees delete-reply on baked-in replies in r2', await bp3.locator('#pagepin-root .pop [data-act="delete-reply"]').count() === 3);
+    const deletedReplyId = await bp3.locator('#pagepin-root .msg', { hasText: 'From tab A' }).getAttribute('data-rid');
+    await bp3.locator('#pagepin-root .msg', { hasText: 'From tab A' }).locator('[data-act="delete-reply"]').click();
+    await bp3.locator('#pagepin-root .msg', { hasText: 'From tab A' }).locator('[data-act="confirm-delete-reply"]').click();
+    await bp3.waitForTimeout(250);
+    await bp3.reload();
+    await bp3.locator('#pagepin-root .bar').waitFor({ timeout: 10000 });
+    await bp3.locator('#pagepin-root .pin[data-id]').first().click();
+    const r2AfterReloadMsgs = await bp3.locator('#pagepin-root .pop .body').allInnerTexts();
+    check('deleted baked-in reply stays deleted across reload', !r2AfterReloadMsgs.includes('From tab A') && r2AfterReloadMsgs.includes('Bob reply 1') && r2AfterReloadMsgs.includes('From tab B'), JSON.stringify(r2AfterReloadMsgs));
+    const r3File = await exportAndCollect(bob.sw, bp3, OUT);
+    const r3Meta = extractMeta(fs.readFileSync(r3File, 'utf8'));
+    const r3CommentId = r3Meta && r3Meta.data.comments[0] && r3Meta.data.comments[0].id;
+    const r3TombKey = r3CommentId && deletedReplyId ? 'r:' + r3CommentId + ':' + deletedReplyId : '';
+    check('r3 removes deleted reply and keeps its tombstone', !!r3Meta && r3Meta.data.revision === 3 && r3Meta.data.comments[0].replies.length === 2 && r3Meta.data.comments[0].replies.every((r) => r.text !== 'From tab A') && !!r3TombKey && Number(r3Meta.data.tombstones[r3TombKey]) > 0, JSON.stringify(r3Meta && { rev: r3Meta.data.revision, replies: r3Meta.data.comments[0].replies.map((r) => r.text), deletedReplyId, r3TombKey, tomb: r3Meta.data.tombstones[r3TombKey] }));
+    await bp3.close();
 
     // ---- 7. Security & auto-open toggle edge cases ----
     // 7a. Spoofed live page (has data-pagepin-snapshot + v2 comment, but live script / no CSP)
@@ -278,6 +345,19 @@ async function launchProfile() {
     }, r1Url);
     check('autoOpenSnapshot=false prevents auto-activation and sets badge', await sp4.locator('#pagepin-root').count() === 0 && await sp4.locator('[data-pp-viewer-host="float"]').count() === 1 && badgeText === '1', `badge=${badgeText}`);
     await sp4.close();
+
+    // 7e. Unattributed reply (authorId: null) in snapshot cannot be deleted
+    const unattrMeta = JSON.parse(JSON.stringify(r1Meta.data));
+    unattrMeta.exportId = 'exp_unattr_reply_test_01';
+    unattrMeta.comments[0].replies = [{ id: 'r_unattr_1', text: 'Legacy reply', author: 'Someone', authorId: null, createdAt: Date.now() }];
+    const unattrHtml = r1Html.replace(/<!-- pagepin:v2 [\s\S]*? --><script>/, `<!-- pagepin:v2 ${JSON.stringify(unattrMeta).replace(/</g, '\\u003c').replace(/>/g, '\\u003e').replace(/--/g, '\\u002d\\u002d')} --><script>`);
+    served.set('unattr-reply.html', unattrHtml);
+    const sp5 = await alice.ctx.newPage();
+    await sp5.goto('http://127.0.0.1:18912/unattr-reply.html');
+    await sp5.locator('#pagepin-root .bar').waitFor({ timeout: 10000 });
+    await sp5.locator('#pagepin-root .pin[data-id]').first().click();
+    check('unattributed reply in snapshot cannot be deleted', await sp5.locator('#pagepin-root .pop .msg').count() === 2 && await sp5.locator('#pagepin-root .pop [data-act="delete-reply"]').count() === 0);
+    await sp5.close();
   } finally {
     await alice.ctx.close();
     await bob.ctx.close();
