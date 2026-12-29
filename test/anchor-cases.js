@@ -25,6 +25,12 @@ const PAGES = {
   slides: doc('', '<div style="position:relative"><div class="slide"><h3>Plan 1 costs $10</h3><button>Choose</button></div><div class="slide" hidden style="padding:200px 0 0 500px"><h3>Plan 2 costs $20</h3><button>Choose</button></div></div>'),
   toggle: doc('', ['10', '100'].map((n, i) => `<div class="slide" ${i ? 'hidden style="padding:200px 0 0 500px"' : ''}><h3>Pro costs $${n}</h3><button>Choose</button><ul><li>Unlimited projects and comments for the whole team</li><li>Priority support by email and chat</li></ul></div>`).join('')),
   tabset: doc('', ['10', '100'].map((n, i) => `<div class="slide" role="tabpanel" ${i ? 'hidden style="padding:200px 0 0 500px"' : ''}><h3>Pro costs $${n}</h3><button>Choose</button><p>Unlimited projects and comments for the whole team</p></div>`).join('')),
+  steps: doc('', '<div id="w"><div class="slide"><h3>Step 1 of 3</h3><p>Fill in the form below and press the button to carry on</p><button>Continue</button></div></div>'),
+  panels: doc('', ['Invoice', 'Member'].map((n, i) => `<div class="slide" role="tabpanel" ${i ? 'hidden' : ''}><div class="sc" style="height:300px;overflow:auto"><div>${Array.from({ length: 30 }, (_, j) => `<p style="height:20px;margin:20px 0">${n} row ${j}</p>`).join('')}</div></div></div>`).join('')),
+  sticky: doc('', `${lines(50)}<section><h2 id="st" style="position:sticky;top:0;height:40px;margin:0">Sticky heading</h2>${lines(50)}</section>`),
+  zoomed: doc('html{zoom:1.5}', `<main>${lines(60)}</main>`),
+  scripted: doc('html,body{height:100%;overflow:hidden}', `<div id="sc" style="height:600px;overflow:hidden"><div>${lines(80)}</div></div>`),
+  disabled: doc('', '<div style="position:fixed;inset:0;z-index:0;background:linear-gradient(#eef,#fee)"></div><main style="position:relative;z-index:1;width:600px;margin:60px auto;height:2000px"><button id="d" style="margin:40px 0 0 500px;width:100px;height:30px">Save it</button></main>'),
   drawer: doc('html,body{height:100%;overflow:hidden}', '<div id="app" style="height:100vh;overflow:hidden;position:relative"><div style="height:50px">Top bar</div><button id="b" style="position:absolute;left:1150px;top:300px;width:100px">Buy now</button><div style="position:absolute;left:1280px;top:0;width:500px;height:1500px">drawer</div></div>'),
   overlay: doc('', `<main>${lines(40)}</main><div id="ov" hidden style="position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:50">Dialog</div>`),
 };
@@ -189,6 +195,56 @@ const LIVE = '#pagepin-root', VIEW = '[data-pp-viewer-host="pins"]';
       await scroll(p, '#sc', 950);
       const c = await pin(p);
       check('an older comment keeps its spot and scrolls after its element goes', near(a, b.x + 20, b.y + 10) && near(c, b.x + 20, b.y + 60), S([b, a, c]));
+    },
+    async steps() {
+      const p = await open('steps'), b = await box(p, '.slide button');
+      await pinAt(p, b.x + 20, b.y + 10);
+      await p.evaluate(() => { const a = document.querySelector('.slide'), c = a.cloneNode(true); a.hidden = true; c.style.cssText = 'padding:200px 0 0 500px'; c.querySelector('h3').textContent = 'Step 2 of 3'; a.after(c); });
+      await p.waitForTimeout(1200);
+      const n = await box(p, '.slide button'), s = await pin(p);
+      check('a pin stays off the same button on a step added later', !near(s, n.x + 20, n.y + 10), S([s, n]));
+    },
+    async refreshed() {
+      // The page fades in an identical copy of a view and hides the old one, without navigating.
+      const p = await open('shell?f=1'), sel = '.card:nth-child(2) h3', b = await box(p, sel);
+      await pinAt(p, b.x + 12, b.y + 8);
+      await p.evaluate(() => { const a = document.querySelector('.view'), c = a.cloneNode(true); a.after(c); setTimeout(() => { a.hidden = true; }, 300); });
+      await p.waitForTimeout(1500);
+      await scroll(p, '.view', 100);
+      const s = await pin(p), n = await box(p, sel);
+      check('a pin follows its view when the page swaps in an identical copy', near(s, n.x + 12, n.y + 8), S([s, n]));
+    },
+    async panels() {
+      const p = await open('panels');
+      await pinAt(p, 30, 190);
+      await p.evaluate(() => { const [a, c] = document.querySelectorAll('.slide'); a.hidden = true; c.hidden = false; });
+      await p.waitForTimeout(1200);
+      const a = await pin(p);
+      await scroll(p, '.sc', 60);
+      check("a closed tab's pin does not scroll with the open tab", (await pin(p)).y === a.y, S([a, await pin(p)]));
+    },
+    async reveal() {
+      for (const [page, sel, from] of [['sticky', '#st', null], ['zoomed', '#p50', null], ['scripted', '#p60', '#sc']]) {
+        const p = await open(page);
+        await p.evaluate((sel) => document.querySelector(sel).scrollIntoView({ block: 'center' }), sel);
+        await p.waitForTimeout(200);
+        const b = await box(p, sel);
+        await pinAt(p, b.x + 20, b.y + 10);
+        const v = page !== 'scripted' && await exported(p);
+        for (const [label, pg, host] of [['live', p, LIVE], ...(v ? [['export', v, VIEW]] : [])]) {
+          await scroll(pg, from, 0);
+          await clickItem(pg);
+          const s = await pin(pg, host);
+          check(`${label}: a list item brings a far-off pin into view (${page})`, whole(s) && s.y > 30 && s.y < 790, S(s));
+        }
+      }
+    },
+    async disabled() {
+      const p = await open('disabled'), b = await box(p, '#d');
+      await pinAt(p, b.r - 10, b.y + 10);
+      await p.evaluate(() => { document.querySelector('#d').style.pointerEvents = 'none'; });
+      await p.waitForTimeout(1200);
+      check('a disabled button over a backdrop keeps its pin', whole(await pin(p)), S(await pin(p)));
     },
     async drawer() {
       const p = await open('drawer'), b = await box(p, '#b');

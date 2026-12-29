@@ -56,11 +56,10 @@ globalThis.__pagepinClip = function pagepinClip(el, x, y, size, hosts) {
   // ancestor overlaps the cover. Undecided means a neighbour, such as a bar the anchor is nearing.
   const isAbove = (cover, r, tipIn) => {
     const order = (n, px, py) => {
-      for (const h of stackAt(px, py)) {
-        if (cover.contains(h)) return 1;
-        if (h === n || n.contains(h)) return -1;
-      }
-      return 0;
+      // Both have to be there: hit tests skip pointer-events:none, which says nothing about paint.
+      const stack = stackAt(px, py), c = stack.findIndex((h) => cover.contains(h));
+      const a = stack.findIndex((h) => n.contains(h) && !cover.contains(h));
+      return c < 0 || a < 0 ? 0 : c < a ? 1 : -1;
     };
     let o = tipIn ? order(el, x + 1, y - 1) : 0;
     for (let n = el; !o && n && !n.contains(cover); n = n.parentElement) {
@@ -98,14 +97,15 @@ globalThis.__pagepinClip = function pagepinClip(el, x, y, size, hosts) {
   return edges.some((d) => d > 0) ? `clip-path:inset(${edges.map(side).join(' ')});` : '';
 };
 
-// Scroll the spot a pin points at into view: only through boxes the reader could scroll back, and
-// by the pin's own position, since its anchor can be taller than the screen. Self-contained too.
-globalThis.__pagepinReveal = function pagepinReveal(el, rx, ry, z) {
+// Scroll the spot a pin points at into view, by the pin's own position, since its anchor can be
+// taller than the screen. Boxes with overflow:hidden are scrolled only on a live page, whose scripts
+// may scroll them back; in an export that would shift the layout for good. Self-contained too.
+globalThis.__pagepinReveal = function pagepinReveal(el, rx, ry, zoom, live) {
   const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
   const root = document.documentElement, r = el.getBoundingClientRect();
   let x = r.left + rx * r.width, y = r.top + ry * r.height, held = false;
   if (!Number.isFinite(x + y)) return;
-  const by = (n, box) => {
+  const by = (n, box, z) => {
     let top = y - (box.top + box.bottom) / 2, left = x < box.left || x > box.right ? x - (box.left + box.right) / 2 : 0;
     const maxY = (n.scrollHeight - n.clientHeight) * z, maxX = (n.scrollWidth - n.clientWidth) * z, rtl = getComputedStyle(n).direction === 'rtl';
     top = Math.max(-n.scrollTop * z, Math.min(top, maxY - n.scrollTop * z));
@@ -113,17 +113,22 @@ globalThis.__pagepinReveal = function pagepinReveal(el, rx, ry, z) {
     n.scrollBy({ top: top / z, left: left / z, behavior });
     x -= left; y -= top;
   };
+  const within = (b) => x >= b.left && x <= b.right && y >= b.top && y <= b.bottom;
+  // `held`: inside something sticky. Once in view it may be stuck, and scrolling wouldn't move it.
   for (let n = el; n && n !== root; n = n.parentElement) {
     const cs = getComputedStyle(n);
-    if (n !== el && !(n === document.body && getComputedStyle(root).overflowY === 'visible') && /auto|scroll/.test(cs.overflowY + cs.overflowX)) {
-      // Scrolling can't move a pin that is stuck in place inside this box.
-      if (!held) by(n, n.getBoundingClientRect());
-      held = false;
+    const flow = cs.overflowY + cs.overflowX, free = /auto|scroll/.test(flow);
+    if (n !== el && !(n === document.body && getComputedStyle(root).overflowY === 'visible') && (free || (live && /hidden/.test(flow)))) {
+      const b = n.getBoundingClientRect();
+      if ((free && !held) || !within(b)) by(n, b, zoom);
+      if (free) held = false;
     }
     if (cs.position === 'fixed') return;
     if (cs.position === 'sticky') held = true;
   }
-  if (!held) by(document.scrollingElement || root, { top: 0, left: 0, right: innerWidth, bottom: innerHeight });
+  const view = { top: 0, left: 0, right: innerWidth, bottom: innerHeight };
+  // The page's own scroller counts in viewport pixels, whatever the zoom on <html>.
+  if (!held || !within(view)) by(document.scrollingElement || root, view, 1);
 };
 
 // Read-only viewer embedded in every export. It is serialized with Function.prototype.toString,

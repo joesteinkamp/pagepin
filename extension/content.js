@@ -575,6 +575,7 @@
   const anchorCache = new WeakMap();
   let shownAt = new WeakMap(); // anchor element → when it was last seen on screen
   const addedAt = new WeakMap(); // element → when the page inserted it, if that was while we ran
+  let movedAt = 0; // when the page last navigated without reloading
   const age = (el) => { let t = 0; for (let n = el; n; n = n.parentElement) t = Math.max(t, addedAt.get(n) || 0); return t; };
   function resolveAnchorEl(a, commentId) {
     if (state.snapshot && commentId) {
@@ -623,18 +624,26 @@
   const follow = (path, from) => path.reduce((m, i) => m && m.children[i], from);
   const wordsOf = (el) => new Set((el.textContent || '').slice(0, 20000).toLowerCase().split(/\s+/).filter(Boolean));
   // Is `twin` a fresh copy of el, or a different slide, step or plan that merely looks like it?
-  // Context ignores numbers, so also compare the whole views, numbers included. And a copy is made
-  // after the original was last on screen; something already there alongside it is something else.
-  function isCopy(el, view, twin, fp) {
-    const seen = shownAt.get(el), fresh = seen !== undefined && age(twin) > seen;
-    if (seen !== undefined && !fresh) return false;
-    if (view === el) return fresh || contextOf(twin) === fp.ctx;
-    let other = twin;
-    for (let n = el; n !== view && other.parentElement && other.parentElement !== document.body; n = n.parentElement) other = other.parentElement;
+  // A copy is made after the original was last on screen, when the page navigates back to it.
+  // Something that was already there, or came without navigating (a next step), is something else.
+  function madeOnReturn(el, twin) {
+    const seen = shownAt.get(el);
+    return seen === undefined ? undefined : movedAt > seen && age(twin) > seen;
+  }
+  // A refresh can also swap in a copy without navigating; then every word has to match.
+  function sameView(el, view, other) {
     const A = wordsOf(view), B = wordsOf(other);
     let both = 0;
     for (const w of A) if (B.has(w)) both++;
-    return both / (A.size + B.size - both) >= 0.5;
+    return both / (A.size + B.size - both) >= (madeOnReturn(el, other) === false ? 1 : 0.5);
+  }
+  // Context ignores numbers, so also compare the whole views, numbers included.
+  function isCopy(el, view, twin, fp) {
+    const fresh = madeOnReturn(el, twin);
+    if (view === el) return fresh !== false && (fresh || contextOf(twin) === fp.ctx);
+    let other = twin;
+    for (let n = el; n !== view && other.parentElement && other.parentElement !== document.body; n = n.parentElement) other = other.parentElement;
+    return sameView(el, view, other);
   }
   // Coming back to a view, some routers keep the old copy hidden and mount a fresh one, so the
   // saved selector finds the hidden copy. Move to the visible copy, but only when its surroundings
@@ -661,13 +670,13 @@
   // The visible counterpart of the scroll box el sits in, when the whole view around it is hidden.
   function twinScroller(el) {
     const view = hiddenView(el);
-    if (!view) return null;
+    if (!view || view.closest('[role="tabpanel"]')) return null;
     let box = el;
     while (box !== view && !/auto|scroll/.test(getComputedStyle(box).overflowY)) box = box.parentElement;
     const path = pathIn(view, box);
     for (const sib of view.parentElement.children) {
       const n = sib !== view && sib !== host && follow(path, sib);
-      if (n && n.localName === box.localName && rendered(n) && scrollerOf(n) === n) return n;
+      if (n && n.localName === box.localName && rendered(n) && scrollerOf(n) === n && sameView(el, view, sib)) return n;
     }
     return null;
   }
@@ -993,7 +1002,7 @@
         // its anchor (or, with the anchor gone, the saved document position) into view.
         const c = byId(id), behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
         const at = c && place(c.anchor, c.id);
-        if (at) globalThis.__pagepinReveal(at.el, at.rx, at.ry, zoom());
+        if (at) globalThis.__pagepinReveal(at.el, at.rx, at.ry, zoom(), !state.snapshot);
         else if (c) scrollTo({ top: Math.max(0, c.anchor.y - innerHeight / 2), behavior });
         break;
       }
@@ -1212,6 +1221,7 @@
       if (d) { d.style.left = p.x + 'px'; d.style.top = p.y + 'px'; }
     }
   }
+  const onMoved = () => { movedAt = performance.now(); };
   async function checkRoute() {
     if (!state.on || state.snapshot || pageKey() === state.key) return;
     if (typedText()) return; // finish (or cancel) the comment first; it stays on this page
@@ -1260,6 +1270,8 @@
         shownAt = new WeakMap(); // insertions go unseen while off, so ages can't be compared across it
         globalThis.__pagepinIsolate = null;
         removeEventListener('resize', schedule);
+        removeEventListener('popstate', onMoved);
+        if (globalThis.navigation) navigation.removeEventListener('currententrychange', onMoved);
         document.removeEventListener('scroll', schedule, true);
         removeEventListener('popstate', checkRoute);
         removeEventListener('hashchange', checkRoute);
@@ -1306,6 +1318,8 @@
       pwObserver.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true });
       globalThis.__pagepinIsolate = isolate;
       addEventListener('resize', schedule);
+      addEventListener('popstate', onMoved);
+      if (globalThis.navigation) navigation.addEventListener('currententrychange', onMoved);
       document.addEventListener('scroll', schedule, true);
       addEventListener('popstate', checkRoute);
       addEventListener('hashchange', checkRoute);
