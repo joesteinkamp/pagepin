@@ -86,7 +86,8 @@ One stack everywhere: `ui-sans-serif, system-ui, -apple-system, "Segoe UI", Robo
 - **Pins under page chrome:** a pin reads as sitting just above the element it's attached to. When
   that element scrolls under a sticky or fixed element, or past the edge of its scroll box, the pin is
   trimmed there too, then hidden. At rest, and on elements that are themselves sticky or fixed, a pin
-  may overlap its neighbours. Popovers are never trimmed.
+  may overlap its neighbours. Popovers are never trimmed. In the exported viewer the open pin isn't
+  either: an overlay captured in the file can't be closed, so its list item must be able to show it.
 
 ## Components
 

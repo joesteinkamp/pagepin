@@ -135,9 +135,10 @@ node test/e2e.js       # happy path: comment, reply, resolve, persist, export, o
 node test/hostile.js   # regression suite: XSS/exfil vectors, leaks, cascade, SPA, keys, zoom
 node test/collab.js    # onboarding, "Me" vs teammate, v2 comment metadata, auto-reply, r1→r2, concurrency, security
 node test/anchors.js   # pin placement: SPA return, inner scroll boxes, sticky headers
+node test/anchor-cases.js  # pin placement on awkward pages: backdrops, look-alike slides, overlays
 ```
 
-All four load the unpacked extension in headless Chromium. `e2e.js` uses `test/site/`;
+All five load the unpacked extension in headless Chromium. `e2e.js` uses `test/site/`;
 `hostile.js` uses `test/hostile-site/` served from two origins (127.0.0.1:18811 and
 localhost:18812) so cross-site behaviour is real; `collab.js` tests onboarding, `"Me"` vs teammate
 names, v2 HTML comment metadata, auto-reply, two-tab concurrency, and `r1→r2` re-exports. Every case in `hostile.js` was a reproduced bug.
