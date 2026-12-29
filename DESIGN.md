@@ -83,6 +83,10 @@ One stack everywhere: `ui-sans-serif, system-ui, -apple-system, "Segoe UI", Robo
   scroll with the page. The panel, toolbar, pill and toast live in a fixed full-viewport host. In the
   viewer both hosts are promoted to the top layer (`popover="manual"`) after any captured page
   popovers, pins first and then the panel, so page popovers can't paint over them.
+- **Pins under page chrome:** a pin reads as sitting just above the element it's attached to. When
+  that element scrolls under a sticky or fixed element, or past the edge of its scroll box, the pin is
+  trimmed there too, then hidden. At rest, and on elements that are themselves sticky or fixed, a pin
+  may overlap its neighbours. Popovers are never trimmed.
 
 ## Components
 

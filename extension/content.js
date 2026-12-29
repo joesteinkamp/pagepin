@@ -528,8 +528,32 @@
   const zoom = () => document.documentElement.currentCSSZoom || 1;
   const docOrigin = () => document.documentElement.getBoundingClientRect();
 
+  const hasBox = (el) => { const r = el.getBoundingClientRect(); return !!(r.width || r.height); };
+  const rendered = (el) => hasBox(el) && (!el.checkVisibility || el.checkVisibility({ visibilityProperty: true }));
+
+  // Nearest box (el included) that scrolls its content separately from the document.
+  function scrollerOf(el) {
+    for (let n = el; n && n !== document.body && n !== document.documentElement; n = n.parentElement) {
+      const cs = getComputedStyle(n);
+      if ((/auto|scroll|overlay/.test(cs.overflowY) && n.scrollHeight > n.clientHeight + 1)
+        || (/auto|scroll|overlay/.test(cs.overflowX) && n.scrollWidth > n.clientWidth + 1)) return n;
+    }
+    return null;
+  }
+  // A scroll box's own rect stays put while its content moves, so measure from its content instead.
+  function contentOf(scroller) {
+    let best = null, area = 0;
+    for (const c of scroller.children) {
+      const r = c.getBoundingClientRect();
+      if (r.width * r.height > area && !/fixed|sticky/.test(getComputedStyle(c).position) && rendered(c)) { best = c; area = r.width * r.height; }
+    }
+    return best;
+  }
+
   function makeAnchor(cx, cy) {
-    const el = elementAt(cx, cy);
+    let el = elementAt(cx, cy);
+    const sc = scrollerOf(el), sr = sc && sc.getBoundingClientRect();
+    if (sc === el) el = contentOf(sc) || el;
     const r = el.getBoundingClientRect(), o = docOrigin();
     return {
       selector: cssPath(el),
@@ -537,6 +561,7 @@
       rx: r.width ? (cx - r.left) / r.width : 0,
       ry: r.height ? (cy - r.top) / r.height : 0,
       x: cx - o.left, y: cy - o.top, // fallback: document position, if the element is gone
+      ...(sc && { sc: { x: cx - sr.left + sc.scrollLeft, y: cy - sr.top + sc.scrollTop } }), // same, inside its scroll box
     };
   }
 
@@ -554,12 +579,47 @@
     }
     if (!a) return null;
     const hit = anchorCache.get(a);
-    if (hit && hit.el && hit.el.isConnected && performance.now() - hit.t < 750) return hit.el;
+    if (hit && hit.el && hit.el.isConnected && performance.now() - hit.t < (hit.shown ? 750 : 150) && (!hit.shown || hasBox(hit.el))) return hit.el;
     const el = resolveAnchorUncached(a);
-    anchorCache.set(a, { el, t: performance.now() });
+    anchorCache.set(a, { el, t: performance.now(), shown: !!el && hasBox(el) });
     return el;
   }
   function resolveAnchorUncached(a) {
+    const el = matchAnchor(a);
+    return el && !rendered(el) ? visibleTwin(el, a.fp) || el : el;
+  }
+  function bestByContext(cands, ctx, min) {
+    let best = null, bestScore = -1, second = -1;
+    for (const c of cands) {
+      const sc = similarity(contextOf(c), ctx);
+      if (sc > bestScore) { second = bestScore; bestScore = sc; best = c; } else if (sc > second) second = sc;
+    }
+    return best && bestScore >= min && bestScore > second ? best : null;
+  }
+  // Coming back to a view, some routers keep the old copy hidden and mount a fresh one, so the
+  // saved selector finds the hidden copy. Move to the visible copy, but only when its surroundings
+  // agree: a pin inside a closed tab must not jump to a similar control in the open one.
+  function visibleTwin(el, fp) {
+    if (!fp || !fp.ctx || el.closest('[role="tabpanel"]')) return null;
+    if (fp.text || fp.src || fp.label) {
+      const twin = bestByContext([...document.getElementsByTagName(fp.tag)].filter((c) => fpMatches(c, fp) && !host.contains(c) && rendered(c)), fp.ctx, 0.8);
+      if (twin) return twin;
+    }
+    // Text changed too (timestamps, prices): same place inside a visible sibling of the hidden view.
+    let view = el;
+    while (view.parentElement && !hasBox(view.parentElement)) view = view.parentElement;
+    if (!view.parentElement || view === el) return null;
+    const path = [];
+    for (let n = el; n !== view; n = n.parentElement) path.unshift([...n.parentElement.children].indexOf(n));
+    const twins = [];
+    for (const sib of view.parentElement.children) {
+      if (sib === view || sib === host || sib.localName !== view.localName || (view.id && sib.id && sib.id !== view.id)) continue;
+      const n = path.reduce((m, i) => m && m.children[i], sib);
+      if (n && n.localName === el.localName && rendered(n)) twins.push(n);
+    }
+    return bestByContext(twins, fp.ctx, 0.8);
+  }
+  function matchAnchor(a) {
     let el = null;
     try { el = a.selector ? document.querySelector(a.selector) : null; } catch {}
     const fp = a.fp;
@@ -571,27 +631,47 @@
       const cands = [...document.getElementsByTagName(fp.tag)].filter((c) => fpMatches(c, fp) && !host.contains(c));
       if (cands.length === 1) return cands[0];
       if (cands.length > 1 && fp.ctx) {
-        let best = null, bestScore = -1, second = -1;
-        for (const c of cands) {
-          const sc = similarity(contextOf(c), fp.ctx);
-          if (sc > bestScore) { second = bestScore; bestScore = sc; best = c; } else if (sc > second) second = sc;
-        }
-        if (best && bestScore >= 0.5 && bestScore > second) return best;
+        const shown = cands.filter(rendered);
+        const best = bestByContext(shown.length ? shown : cands, fp.ctx, 0.5);
+        if (best) return best;
       }
       if (el && fpMatches(el, fp)) return el;
     }
     return el; // content changed in place: the selector is still the best guess
   }
 
+  // Where a comment sits right now: an element plus a relative offset, or null when only the saved
+  // document position is left. If the element is gone or hidden but its page scrolls in an inner
+  // box, hold on to that box's content; a document position there would float over the page.
+  function place(a, commentId) {
+    const el = resolveAnchorEl(a, commentId);
+    if (el && hasBox(el)) return { el, rx: a.rx, ry: a.ry };
+    if (!a || (!el && !a.selector)) return null;
+    let near = el;
+    if (el) while (near && !hasBox(near)) near = near.parentElement;
+    else {
+      for (const parts = a.selector.split(' > ').slice(0, -1); parts.length && !(near && hasBox(near)); parts.pop()) {
+        try { near = document.querySelector(parts.join(' > ')); } catch {}
+      }
+    }
+    const scroller = near && scrollerOf(near), ref = scroller && contentOf(scroller);
+    if (!ref) return null;
+    const s = scroller.getBoundingClientRect(), r = ref.getBoundingClientRect(), o = docOrigin();
+    // Comments saved before `sc` existed: assume the box was scrolled to its start.
+    const sc = a.sc || { x: a.x + o.left - s.left, y: a.y + o.top - s.top };
+    return { el: ref, scroller, rx: (s.left - scroller.scrollLeft + sc.x - r.left) / r.width, ry: (s.top - scroller.scrollTop + sc.y - r.top) / r.height };
+  }
+
   function pinPos(a, commentId) {
-    const el = resolveAnchorEl(a, commentId), z = zoom();
-    if (el) {
-      const r = el.getBoundingClientRect();
-      if (r.width || r.height) return { x: (r.left + a.rx * r.width) / z, y: (r.top + a.ry * r.height) / z };
+    const at = place(a, commentId), z = zoom();
+    if (at) {
+      const r = at.el.getBoundingClientRect();
+      return { el: at.el, x: (r.left + at.rx * r.width) / z, y: (r.top + at.ry * r.height) / z };
     }
     const o = docOrigin();
-    return { x: (o.left + a.x) / z, y: (o.top + a.y) / z };
+    return { el: null, x: (o.left + a.x) / z, y: (o.top + a.y) / z };
   }
+  const clipOf = (p) => { const z = zoom(); return globalThis.__pagepinClip(p.el, p.x * z, p.y * z, 30 * z, [host]); };
 
   function popPos(p) {
     const W = 300, z = zoom(), vw = innerWidth / z, vh = innerHeight / z;
@@ -667,7 +747,7 @@
     const html = visible().map((c) => {
       const p = pinPos(c.anchor, c.id);
       return `<button class="pin${c.resolved ? ' resolved' : ''}${state.openId === c.id ? ' active' : ''}" data-act="open" data-id="${esc(c.id)}"
-        style="left:${p.x}px;top:${p.y}px" aria-label="Comment ${Number(c.n)}: ${esc(c.text.slice(0, 60))}">${Number(c.n)}</button>`;
+        style="left:${p.x}px;top:${p.y}px;${clipOf(p)}" aria-label="Comment ${Number(c.n)}: ${esc(c.text.slice(0, 60))}">${Number(c.n)}</button>`;
     });
     if (state.draft) {
       const p = pinPos(state.draft.anchor);
@@ -858,8 +938,11 @@
         // Pins live in a fixed top-layer host, so scrolling the pin itself moves nothing: scroll
         // its anchor (or, with the anchor gone, the saved document position) into view.
         const c = byId(id), behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
-        const el = c && resolveAnchorEl(c.anchor, c.id);
-        if (el && el.isConnected) el.scrollIntoView({ block: 'center', inline: 'nearest', behavior });
+        const at = c && place(c.anchor, c.id);
+        if (at && at.scroller) {
+          const s = at.scroller.getBoundingClientRect(), r = at.el.getBoundingClientRect();
+          at.scroller.scrollBy({ top: r.top + at.ry * r.height - (s.top + s.height / 2), behavior });
+        } else if (at) at.el.scrollIntoView({ block: 'center', inline: 'nearest', behavior });
         else if (c) scrollTo({ top: Math.max(0, c.anchor.y - innerHeight / 2), behavior });
         break;
       }
@@ -1058,12 +1141,15 @@
   let raf = 0;
   const schedule = () => { if (state.on && !raf) raf = requestAnimationFrame(() => { raf = 0; reposition(); }); };
   function reposition() {
+    // Measure everything first, then write, so each pin doesn't force a fresh layout.
+    const moves = [];
     for (const b of ui.pins.querySelectorAll('.pin[data-id]')) {
       const c = byId(b.dataset.id);
       if (!c) continue;
       const p = pinPos(c.anchor, c.id);
-      b.style.left = p.x + 'px'; b.style.top = p.y + 'px';
+      moves.push([b, `left:${p.x}px;top:${p.y}px;${clipOf(p)}`]);
     }
+    for (const [b, css] of moves) b.style.cssText = css;
     const openC = state.openId && byId(state.openId);
     const cur = state.draft ? state.draft.anchor : openC?.anchor;
     const pop = ui.pins.querySelector('.pop');
@@ -1239,7 +1325,11 @@
   }
   function snapshot() {
     const realAuthor = exportAuthorName();
-    const prepared = state.comments.map(({ page, ...c }) => {
+    // The export has no selectors to fall back on, so save the placement that is on screen now.
+    const placed = new Map(state.comments.map((c) => [c.id, place(c.anchor, c.id)]));
+    const prepared = state.comments.map(({ page, ...saved }) => {
+      const at = placed.get(saved.id);
+      const c = at ? { ...saved, anchor: { ...saved.anchor, rx: at.rx, ry: at.ry } } : saved;
       if (state.snapshot) return c;
       const author = (!c.authorId || !c.author || c.author === 'Me') ? realAuthor : c.author;
       const authorId = c.authorId || state.userId;
@@ -1253,8 +1343,8 @@
     });
     return globalThis.__pagepin.buildSnapshot({
       comments: prepared,
-      resolveAnchorEl, hostIds: [HOST_ID], uiCss: CSS_ALL,
-      viewerSrc: globalThis.__pagepinViewer.toString(), pageUrl: pageUrlForExport(), sha256,
+      resolveAnchorEl: (a, id) => (placed.get(id) || {}).el || resolveAnchorEl(a, id), hostIds: [HOST_ID], uiCss: CSS_ALL,
+      viewerSrc: `(css) => (${globalThis.__pagepinViewer})(css, ${globalThis.__pagepinClip})`, pageUrl: pageUrlForExport(), sha256,
       wasPassword: (el) => everPassword.has(el) || !!(globalThis.__pagepinEverPassword && globalThis.__pagepinEverPassword.has(el)),
       sourceSnapshot: state.snapshot,
       updatedBy: realAuthor,
