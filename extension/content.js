@@ -65,8 +65,10 @@
 .ib:focus-visible { outline:2px solid var(--accent); }
 .ib.on { color:var(--accent); }
 .ib svg { width:16px; height:16px; }
+/* Live UI only (the exported viewer has no compose box or toolbar): stop above the toolbar. */
+.pop:has(.compose) { max-height:calc(100vh - 88px); }
 .compose { padding:10px; display:flex; flex-direction:column; gap:8px; }
-.compose textarea { all:unset; box-sizing:border-box; display:block; width:100%; min-height:60px; max-height:200px; padding:8px 10px; border:1px solid var(--line);
+.compose textarea { all:unset; box-sizing:border-box; display:block; width:100%; field-sizing:content; min-height:60px; max-height:min(480px, calc(100vh - 204px)); padding:8px 10px; border:1px solid var(--line);
   border-radius:8px; background:var(--surface); color:var(--ink); font:13px/1.45 ui-sans-serif, system-ui, sans-serif; white-space:pre-wrap; overflow:auto; }
 .compose textarea:focus { border-color:var(--accent); box-shadow:0 0 0 3px rgba(91,75,255,.2); }
 .row { display:flex; justify-content:space-between; align-items:center; gap:8px; }
@@ -674,13 +676,14 @@
       html.push(`<div class="pin draft" style="left:${p.x}px;top:${p.y}px">+</div>`);
     }
     ui.pins.innerHTML = html.join('') + popHtml();
-    fitPop();
-    const newPop = ui.pins.querySelector('.pop');
-    if (newPop && keep.popScroll && newPop.dataset.id === state.openId) newPop.scrollTop = keep.popScroll;
     const draft = ui.pins.querySelector('textarea[data-field="draft"]');
     const reply = ui.pins.querySelector('textarea[data-field="reply"]');
     if (draft && keep.draft) { draft.value = keep.draft; ui.pins.querySelector('[data-act="post"]').disabled = !keep.draft.trim(); }
     if (reply && keep.reply && keep.replyFor === state.openId) { reply.value = keep.reply; ui.pins.querySelector('[data-act="reply"]').disabled = !keep.reply.trim(); }
+    // After the text is back: it sets the textarea's height, and so the popover's.
+    fitPop();
+    const newPop = ui.pins.querySelector('.pop');
+    if (newPop && keep.popScroll && newPop.dataset.id === state.openId) newPop.scrollTop = keep.popScroll;
     if (state.focusPop) {
       state.focusPop = false;
       const ta = draft || reply;
@@ -688,12 +691,13 @@
     }
   }
 
-  // popPos guesses before the popover exists; once rendered, pull it up so its bottom is on screen.
+  // popPos guesses before the popover exists; once rendered, pull it up so its bottom clears the toolbar
+  // (76px, like .panel).
   function fitPop() {
     const pop = ui.pins.querySelector('.pop');
     if (!pop) return;
     const vh = innerHeight / zoom(), top = parseFloat(pop.style.top) || 0;
-    const fit = Math.max(12, Math.min(top, vh - pop.offsetHeight - 12));
+    const fit = Math.max(12, Math.min(top, vh - pop.offsetHeight - 76));
     if (fit !== top) pop.style.top = fit + 'px';
   }
 
@@ -965,6 +969,12 @@
     const t = realTarget(e), f = t.dataset && t.dataset.field;
     if (f === 'draft') { const b = q('[data-act="post"]'); if (b) b.disabled = !t.value.trim(); }
     if (f === 'reply') { const b = q('[data-act="reply"]'); if (b) b.disabled = !t.value.trim(); }
+    if (f === 'draft' || f === 'reply') {
+      reposition(); // the textarea grows with its text; keep the popover on screen
+      // In a thread taller than the screen, keep the Reply button in view under the growing text.
+      const pop = q('.pop');
+      if (pop && t.selectionEnd === t.value.length) pop.scrollTop = pop.scrollHeight;
+    }
     if (f === 'author') {
       state.author = t.value;
       chrome.storage.local.set({ [AUTHOR_KEY]: t.value.trim() });

@@ -64,6 +64,27 @@ const check = (name, ok, extra = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  
       Math.abs(cancelBox.y - postBox.y) < 2 && cancelBox.x + cancelBox.width <= postBox.x + 1 && postBox.x + postBox.width <= popBox.x + popBox.width,
       JSON.stringify({ cancel: cancelBox, post: postBox, pop: popBox })
     );
+    // The textarea grows with its text up to 480px, and the popover stays on screen.
+    {
+      const ta = host.locator('textarea[data-field="draft"]');
+      const lines = (n) => Array.from({ length: n }, (_, i) => 'line ' + i).join('\n');
+      const taH = async () => (await ta.boundingBox()).height;
+      const postBottom = async () => { const b = await host.locator('[data-act="post"]').boundingBox(); return b.y + b.height; };
+      const h0 = await taH();
+      await ta.fill(lines(12));
+      const h12 = await taH(), fits = await ta.evaluate((t) => t.scrollHeight <= t.clientHeight);
+      check('draft textarea grows to fit its text', h0 === 60 && h12 > 200 && h12 < 480 && fits, `${h0} -> ${h12}`);
+      await ta.fill(lines(80));
+      check('draft textarea stops at 480px and scrolls', await taH() === 480 && await ta.evaluate((t) => t.scrollHeight > t.clientHeight), String(await taH()));
+      await page.setViewportSize({ width: 1280, height: 500 });
+      await page.waitForTimeout(100);
+      const barTop = (await host.locator('.bar').boundingBox()).y;
+      const popFits = await host.locator('.pop').evaluate((p) => p.scrollHeight <= p.clientHeight);
+      check('short viewport: grown draft keeps Post above the toolbar', await postBottom() <= barTop && popFits, String(await postBottom()));
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await ta.fill('');
+      check('draft textarea shrinks back when cleared', await taH() === h0, String(await taH()));
+    }
     await host.locator('textarea[data-field="draft"]').fill('Headline is too loose — tighten tracking');
     await host.locator('textarea[data-field="draft"]').press('Control+Enter');
     check('comment 1 posted', await host.locator('.pin[data-id]').count() === 1);
