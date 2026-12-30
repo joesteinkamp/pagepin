@@ -530,8 +530,37 @@
   const zoom = () => document.documentElement.currentCSSZoom || 1;
   const docOrigin = () => document.documentElement.getBoundingClientRect();
 
+  const hasBox = (el) => { const r = el.getBoundingClientRect(); return !!(r.width || r.height); };
+  const rendered = (el) => hasBox(el) && (!el.checkVisibility || el.checkVisibility({ visibilityProperty: true }));
+
+  // Nearest box (el included) that scrolls its content separately from the document.
+  function scrollerOf(el) {
+    for (let n = el; n && n !== document.body && n !== document.documentElement; n = n.parentElement) {
+      const cs = getComputedStyle(n);
+      if ((/auto|scroll|overlay/.test(cs.overflowY) && n.scrollHeight > n.clientHeight + 1)
+        || (/auto|scroll|overlay/.test(cs.overflowX) && n.scrollWidth > n.clientWidth + 1)) return n;
+    }
+    return null;
+  }
+  // A scroll box's own rect stays put while its content moves, so measure from its content instead.
+  function contentOf(scroller) {
+    let best = null, area = 0;
+    for (const c of scroller.children) {
+      const r = c.getBoundingClientRect();
+      if (r.width * r.height > area && !/fixed|sticky/.test(getComputedStyle(c).position) && rendered(c)) { best = c; area = r.width * r.height; }
+    }
+    return best;
+  }
+
+  const inScroller = (sc, x, y) => {
+    const r = sc.getBoundingClientRect(), z = zoom();
+    return { x: (x - r.left) / z + sc.scrollLeft, y: (y - r.top) / z + sc.scrollTop };
+  };
+
   function makeAnchor(cx, cy) {
-    const el = elementAt(cx, cy);
+    let el = elementAt(cx, cy);
+    const sc = scrollerOf(el);
+    if (sc === el) el = contentOf(sc) || el;
     const r = el.getBoundingClientRect(), o = docOrigin();
     return {
       selector: cssPath(el),
@@ -539,12 +568,17 @@
       rx: r.width ? (cx - r.left) / r.width : 0,
       ry: r.height ? (cy - r.top) / r.height : 0,
       x: cx - o.left, y: cy - o.top, // fallback: document position, if the element is gone
+      ...(sc && { sc: inScroller(sc, cx, cy) }), // same, inside its scroll box
     };
   }
 
   // Resolution is cached briefly so pins on changing content (clocks, prices) don't rescan the
   // whole DOM on every scroll frame.
   const anchorCache = new WeakMap();
+  let shownAt = new WeakMap(); // anchor element → when it was last seen on screen
+  const addedAt = new WeakMap(); // element → when the page inserted it, if that was while we ran
+  let movedAt = 0; // when the page last navigated without reloading
+  const age = (el) => { let t = 0; for (let n = el; n; n = n.parentElement) t = Math.max(t, addedAt.get(n) || 0); return t; };
   function resolveAnchorEl(a, commentId) {
     if (state.snapshot && commentId) {
       const matches = [];
@@ -556,12 +590,99 @@
     }
     if (!a) return null;
     const hit = anchorCache.get(a);
-    if (hit && hit.el && hit.el.isConnected && performance.now() - hit.t < 750) return hit.el;
-    const el = resolveAnchorUncached(a);
-    anchorCache.set(a, { el, t: performance.now() });
+    if (hit && hit.el && hit.el.isConnected && performance.now() - hit.t < (hit.shown ? 750 : 150) && (!hit.shown || hasBox(hit.el))) {
+      if (hit.shown) shownAt.set(hit.el, performance.now());
+      return hit.el;
+    }
+    const el = resolveAnchorUncached(a), shown = !!el && hasBox(el);
+    anchorCache.set(a, { el, t: performance.now(), shown });
+    if (shown) {
+      shownAt.set(el, performance.now());
+      // Comments saved before `sc` existed get one while their element can still be measured.
+      const sc = !a.sc && a.selector && scrollerOf(el);
+      if (sc) { const r = el.getBoundingClientRect(); a.sc = inScroller(sc, r.left + a.rx * r.width, r.top + a.ry * r.height); }
+    }
     return el;
   }
   function resolveAnchorUncached(a) {
+    const el = matchAnchor(a);
+    return el && !rendered(el) ? visibleTwin(el, a.fp) || el : el;
+  }
+  function bestByContext(cands, ctx, min) {
+    let best = null, bestScore = -1, second = -1;
+    for (const c of cands) {
+      const sc = similarity(contextOf(c), ctx);
+      if (sc > bestScore) { second = bestScore; bestScore = sc; best = c; } else if (sc > second) second = sc;
+    }
+    return best && bestScore >= min && bestScore > second ? best : null;
+  }
+  // The outermost ancestor that is hidden along with el.
+  function hiddenView(el) {
+    let view = el;
+    while (view.parentElement && !hasBox(view.parentElement)) view = view.parentElement;
+    return view.parentElement ? view : null;
+  }
+  const pathIn = (view, el) => { const path = []; for (let n = el; n !== view; n = n.parentElement) path.unshift([...n.parentElement.children].indexOf(n)); return path; };
+  const follow = (path, from) => path.reduce((m, i) => m && m.children[i], from);
+  const wordsOf = (el) => new Set((el.textContent || '').slice(0, 20000).toLowerCase().split(/\s+/).filter(Boolean));
+  // Is `twin` a fresh copy of el, or a different slide, step or plan that merely looks like it?
+  // A copy is made after the original was last on screen, when the page navigates back to it.
+  // Something that was already there, or came without navigating (a next step), is something else.
+  function madeOnReturn(el, twin) {
+    const seen = shownAt.get(el);
+    return seen === undefined ? undefined : movedAt > seen && age(twin) > seen;
+  }
+  // A refresh can also swap in a copy without navigating; then every word has to match.
+  function sameView(el, view, other) {
+    const A = wordsOf(view), B = wordsOf(other);
+    let both = 0;
+    for (const w of A) if (B.has(w)) both++;
+    return both / (A.size + B.size - both) >= (madeOnReturn(el, other) === false ? 1 : 0.5);
+  }
+  // Context ignores numbers, so also compare the whole views, numbers included.
+  function isCopy(el, view, twin, fp) {
+    const fresh = madeOnReturn(el, twin);
+    if (view === el) return fresh !== false && (fresh || contextOf(twin) === fp.ctx);
+    let other = twin;
+    for (let n = el; n !== view && other.parentElement && other.parentElement !== document.body; n = n.parentElement) other = other.parentElement;
+    return sameView(el, view, other);
+  }
+  // Coming back to a view, some routers keep the old copy hidden and mount a fresh one, so the
+  // saved selector finds the hidden copy. Move to the visible copy, but only when its surroundings
+  // agree: a pin inside a closed tab must not jump to a similar control in the open one.
+  function visibleTwin(el, fp) {
+    const view = fp && fp.ctx && hiddenView(el);
+    // Hidden because its tab is closed, rather than because the whole view was put away.
+    if (!view || view.closest('[role="tabpanel"]')) return null;
+    if (fp.text || fp.src || fp.label) {
+      const twin = bestByContext([...document.getElementsByTagName(fp.tag)].filter((c) => fpMatches(c, fp) && !host.contains(c) && rendered(c)), fp.ctx, 0.8);
+      if (twin && isCopy(el, view, twin, fp)) return twin;
+    }
+    // Text changed too (timestamps, prices): same place inside a visible sibling of the hidden view.
+    if (view === el) return null;
+    const path = pathIn(view, el), twins = [];
+    for (const sib of view.parentElement.children) {
+      if (sib === view || sib === host || sib.localName !== view.localName || (view.id && sib.id && sib.id !== view.id)) continue;
+      const n = follow(path, sib);
+      if (n && n.localName === el.localName && rendered(n)) twins.push(n);
+    }
+    const twin = bestByContext(twins, fp.ctx, 0.8);
+    return twin && isCopy(el, view, twin, fp) ? twin : null;
+  }
+  // The visible counterpart of the scroll box el sits in, when the whole view around it is hidden.
+  function twinScroller(el) {
+    const view = hiddenView(el);
+    if (!view || view.closest('[role="tabpanel"]')) return null;
+    let box = el;
+    while (box !== view && !/auto|scroll/.test(getComputedStyle(box).overflowY)) box = box.parentElement;
+    const path = pathIn(view, box);
+    for (const sib of view.parentElement.children) {
+      const n = sib !== view && sib !== host && follow(path, sib);
+      if (n && n.localName === box.localName && rendered(n) && scrollerOf(n) === n && sameView(el, view, sib)) return n;
+    }
+    return null;
+  }
+  function matchAnchor(a) {
     let el = null;
     try { el = a.selector ? document.querySelector(a.selector) : null; } catch {}
     const fp = a.fp;
@@ -573,27 +694,49 @@
       const cands = [...document.getElementsByTagName(fp.tag)].filter((c) => fpMatches(c, fp) && !host.contains(c));
       if (cands.length === 1) return cands[0];
       if (cands.length > 1 && fp.ctx) {
-        let best = null, bestScore = -1, second = -1;
-        for (const c of cands) {
-          const sc = similarity(contextOf(c), fp.ctx);
-          if (sc > bestScore) { second = bestScore; bestScore = sc; best = c; } else if (sc > second) second = sc;
-        }
-        if (best && bestScore >= 0.5 && bestScore > second) return best;
+        const best = bestByContext(cands, fp.ctx, 0.5);
+        if (best) return best;
       }
       if (el && fpMatches(el, fp)) return el;
+      // A hidden old copy and the visible one tie: take the visible one.
+      const best = cands.length > 1 && fp.ctx && bestByContext(cands.filter(rendered), fp.ctx, 0.8);
+      if (best) return best;
     }
     return el; // content changed in place: the selector is still the best guess
   }
 
+  // Where a comment sits right now: an element plus a relative offset, or null when only the saved
+  // document position is left. If the element is gone or hidden but its page scrolls in an inner
+  // box, hold on to that box's content; a document position there would float over the page.
+  function place(a, commentId) {
+    const el = resolveAnchorEl(a, commentId);
+    if (el && hasBox(el)) return { el, rx: a.rx, ry: a.ry };
+    if (!a || (!el && !a.selector)) return null;
+    let near = el;
+    if (el) while (near && !hasBox(near)) near = near.parentElement;
+    else {
+      for (const parts = a.selector.split(' > ').slice(0, -1); parts.length && !(near && hasBox(near)); parts.pop()) {
+        try { near = document.querySelector(parts.join(' > ')); } catch {}
+      }
+    }
+    const scroller = (near && scrollerOf(near)) || (el && twinScroller(el)), ref = scroller && contentOf(scroller);
+    if (!ref) return null;
+    const s = scroller.getBoundingClientRect(), r = ref.getBoundingClientRect(), o = docOrigin(), z = zoom();
+    // Comments saved before `sc` existed: assume the box was scrolled to its start.
+    const sc = a.sc || { x: (a.x + o.left - s.left) / z, y: (a.y + o.top - s.top) / z };
+    return { el: ref, scroller, rx: (s.left + (sc.x - scroller.scrollLeft) * z - r.left) / r.width, ry: (s.top + (sc.y - scroller.scrollTop) * z - r.top) / r.height };
+  }
+
   function pinPos(a, commentId) {
-    const el = resolveAnchorEl(a, commentId), z = zoom();
-    if (el) {
-      const r = el.getBoundingClientRect();
-      if (r.width || r.height) return { x: (r.left + a.rx * r.width) / z, y: (r.top + a.ry * r.height) / z };
+    const at = place(a, commentId), z = zoom();
+    if (at) {
+      const r = at.el.getBoundingClientRect();
+      return { el: at.el, x: (r.left + at.rx * r.width) / z, y: (r.top + at.ry * r.height) / z };
     }
     const o = docOrigin();
-    return { x: (o.left + a.x) / z, y: (o.top + a.y) / z };
+    return { el: null, x: (o.left + a.x) / z, y: (o.top + a.y) / z };
   }
+  const clipOf = (p) => { const z = zoom(); return globalThis.__pagepinClip(p.el, p.x * z, p.y * z, 30 * z, [host]); };
 
   function popPos(p) {
     const W = 300, z = zoom(), vw = innerWidth / z, vh = innerHeight / z;
@@ -669,7 +812,7 @@
     const html = visible().map((c) => {
       const p = pinPos(c.anchor, c.id);
       return `<button class="pin${c.resolved ? ' resolved' : ''}${state.openId === c.id ? ' active' : ''}" data-act="open" data-id="${esc(c.id)}"
-        style="left:${p.x}px;top:${p.y}px" aria-label="Comment ${Number(c.n)}: ${esc(c.text.slice(0, 60))}">${Number(c.n)}</button>`;
+        style="left:${p.x}px;top:${p.y}px;${clipOf(p)}" aria-label="Comment ${Number(c.n)}: ${esc(c.text.slice(0, 60))}">${Number(c.n)}</button>`;
     });
     if (state.draft) {
       const p = pinPos(state.draft.anchor);
@@ -862,8 +1005,8 @@
         // Pins live in a fixed top-layer host, so scrolling the pin itself moves nothing: scroll
         // its anchor (or, with the anchor gone, the saved document position) into view.
         const c = byId(id), behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
-        const el = c && resolveAnchorEl(c.anchor, c.id);
-        if (el && el.isConnected) el.scrollIntoView({ block: 'center', inline: 'nearest', behavior });
+        const at = c && place(c.anchor, c.id);
+        if (at) globalThis.__pagepinReveal(at.el, at.rx, at.ry, zoom(), !state.snapshot);
         else if (c) scrollTo({ top: Math.max(0, c.anchor.y - innerHeight / 2), behavior });
         break;
       }
@@ -1068,12 +1211,15 @@
   let raf = 0;
   const schedule = () => { if (state.on && !raf) raf = requestAnimationFrame(() => { raf = 0; reposition(); }); };
   function reposition() {
+    // Measure everything first, then write, so each pin doesn't force a fresh layout.
+    const moves = [];
     for (const b of ui.pins.querySelectorAll('.pin[data-id]')) {
       const c = byId(b.dataset.id);
       if (!c) continue;
       const p = pinPos(c.anchor, c.id);
-      b.style.left = p.x + 'px'; b.style.top = p.y + 'px';
+      moves.push([b, `left:${p.x}px;top:${p.y}px;${clipOf(p)}`]);
     }
+    for (const [b, css] of moves) b.style.cssText = css;
     const openC = state.openId && byId(state.openId);
     const cur = state.draft ? state.draft.anchor : openC?.anchor;
     const pop = ui.pins.querySelector('.pop');
@@ -1085,6 +1231,7 @@
       if (d) { d.style.left = p.x + 'px'; d.style.top = p.y + 'px'; }
     }
   }
+  const onMoved = () => { movedAt = performance.now(); };
   async function checkRoute() {
     if (!state.on || state.snapshot || pageKey() === state.key) return;
     if (typedText()) return; // finish (or cancel) the comment first; it stays on this page
@@ -1097,8 +1244,9 @@
   const everPassword = new WeakSet();
   const notePasswords = () => document.querySelectorAll('input[type="password" i]').forEach((i) => everPassword.add(i));
   const pwObserver = new MutationObserver((ms) => {
+    for (const m of ms) for (const n of m.addedNodes) if (n.nodeType === 1) addedAt.set(n, performance.now());
     for (const m of ms) if (m.target.localName === 'input' && (m.oldValue || '').toLowerCase() === 'password') everPassword.add(m.target);
-    notePasswords();
+    if (ms.some((m) => m.type === 'attributes')) notePasswords();
   });
 
   function unlockScroll() {
@@ -1129,8 +1277,11 @@
         if (host.hidePopover) { try { host.hidePopover(); } catch {} }
         host.remove();
         ro.disconnect(); clearInterval(tick); clearInterval(modalTick); pwObserver.disconnect();
+        shownAt = new WeakMap(); // insertions go unseen while off, so ages can't be compared across it
         globalThis.__pagepinIsolate = null;
         removeEventListener('resize', schedule);
+        removeEventListener('popstate', onMoved);
+        if (globalThis.navigation) navigation.removeEventListener('currententrychange', onMoved);
         document.removeEventListener('scroll', schedule, true);
         removeEventListener('popstate', checkRoute);
         removeEventListener('hashchange', checkRoute);
@@ -1174,9 +1325,11 @@
       tick = setInterval(() => { schedule(); checkRoute(); }, 1000);
       modalTick = setInterval(syncModal, 250);
       notePasswords();
-      pwObserver.observe(document.documentElement, { subtree: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true });
+      pwObserver.observe(document.documentElement, { subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true });
       globalThis.__pagepinIsolate = isolate;
       addEventListener('resize', schedule);
+      addEventListener('popstate', onMoved);
+      if (globalThis.navigation) navigation.addEventListener('currententrychange', onMoved);
       document.addEventListener('scroll', schedule, true);
       addEventListener('popstate', checkRoute);
       addEventListener('hashchange', checkRoute);
@@ -1249,7 +1402,11 @@
   }
   function snapshot() {
     const realAuthor = exportAuthorName();
-    const prepared = state.comments.map(({ page, ...c }) => {
+    // The export has no selectors to fall back on, so save the placement that is on screen now.
+    const placed = new Map(state.comments.map((c) => [c.id, place(c.anchor, c.id)]));
+    const prepared = state.comments.map(({ page, ...saved }) => {
+      const at = placed.get(saved.id);
+      const c = at ? { ...saved, anchor: { ...saved.anchor, rx: at.rx, ry: at.ry } } : saved;
       if (state.snapshot) return c;
       const author = (!c.authorId || !c.author || c.author === 'Me') ? realAuthor : c.author;
       const authorId = c.authorId || state.userId;
@@ -1263,8 +1420,8 @@
     });
     return globalThis.__pagepin.buildSnapshot({
       comments: prepared,
-      resolveAnchorEl, hostIds: [HOST_ID], uiCss: CSS_ALL,
-      viewerSrc: globalThis.__pagepinViewer.toString(), pageUrl: pageUrlForExport(), sha256,
+      resolveAnchorEl: (a, id) => (placed.get(id) || {}).el || resolveAnchorEl(a, id), hostIds: [HOST_ID], uiCss: CSS_ALL,
+      viewerSrc: `(css) => (${globalThis.__pagepinViewer})(css, ${globalThis.__pagepinClip}, ${globalThis.__pagepinReveal})`, pageUrl: pageUrlForExport(), sha256,
       wasPassword: (el) => everPassword.has(el) || !!(globalThis.__pagepinEverPassword && globalThis.__pagepinEverPassword.has(el)),
       sourceSnapshot: state.snapshot,
       updatedBy: realAuthor,

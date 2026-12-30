@@ -1,6 +1,139 @@
+// Pins are drawn above the whole page, so page z-index can't tuck them under anything. This works
+// out what the page would cover: a sticky/fixed element painted over the pin, or the edge of the
+// scroll box its anchor scrolled past. Returns CSS that hides that part of the pin ('' = all shown).
+// Shared by the live UI and the exported viewer (serialized), so it must be self-contained too.
+// x, y (the pin's tip) and size are viewport pixels.
+globalThis.__pagepinClip = function pagepinClip(el, x, y, size, hosts) {
+  if (!el || !el.isConnected || !Number.isFinite(x + y)) return '';
+  if (x > innerWidth || x + size < 0 || y < 0 || y - size > innerHeight) return ''; // off screen: skip the hit tests
+  const HIDDEN = 'visibility:hidden;', root = document.documentElement;
+  const box = { l: x, t: y - size, r: x + size, b: y };
+  let hidden = false;
+  // Pins are small and covers are bars or panels, so trimming one side is enough. A cover that only
+  // reaches a corner hides the pin if it covers the tip, and is ignored otherwise.
+  const cut = (c) => {
+    if (c.l >= box.r || c.r <= box.l || c.t >= box.b || c.b <= box.t) return;
+    const wide = c.l <= box.l + 2 && c.r >= box.r - 2, tall = c.t <= box.t + 2 && c.b >= box.b - 2;
+    if (wide && tall) hidden = true;
+    else if (wide && c.t <= box.t) box.t = c.b;
+    else if (wide && c.b >= box.b) box.b = c.t;
+    else if (tall && c.l <= box.l) box.l = c.r;
+    else if (tall && c.r >= box.r) box.r = c.l;
+    else if (c.l <= x + 1 && c.r > x + 1 && c.t < y - 1 && c.b >= y - 1) hidden = true;
+  };
+
+  // 1. Scroll boxes and clipping boxes around the anchor.
+  const moved = (n) => !!n && (n.scrollTop !== 0 || n.scrollLeft !== 0); // left is negative in RTL
+  let scrolled = moved(root) || moved(document.body);
+  let stuck = false, everStuck = false, abs = false, inner = false;
+  for (let n = el; n && n !== root; n = n.parentElement) {
+    const cs = getComputedStyle(n);
+    if (n !== el && !(n === document.body && getComputedStyle(root).overflowY === 'visible') && !(abs && cs.position === 'static')
+      && (cs.overflowX !== 'visible' || cs.overflowY !== 'visible')) {
+      const r = n.getBoundingClientRect();
+      if (r.width && r.height) {
+        // `overflow-x: clip` leaves the other axis open, so check each on its own.
+        if (cs.overflowX !== 'visible' && (x < r.left - 1 || x > r.right + 1)) return HIDDEN;
+        if (cs.overflowY !== 'visible' && (y < r.top - 1 || y > r.bottom + 1)) return HIDDEN;
+        // Pins stand above their anchor, so at rest they may poke out of the box; trim only once it scrolls.
+        if (moved(n)) scrolled = inner = true;
+        if (n.scrollTop > 0 && !stuck) cut({ l: -Infinity, r: Infinity, t: -Infinity, b: r.top });
+        if (/auto|scroll/.test(cs.overflowY)) stuck = false;
+      }
+    }
+    if (cs.position !== 'static') abs = cs.position === 'absolute';
+    // Only what holds the anchor still counts: an app shell that is itself fixed can scroll inside.
+    if (cs.position === 'sticky') { stuck = true; everStuck = everStuck || !inner; }
+    if (cs.position === 'fixed') { everStuck = everStuck || !inner; break; }
+  }
+
+  // 2. Sticky and fixed elements painted over the pin.
+  const painted = (n, cs) => !/^(transparent|rgba\(.*, 0\))$/.test(cs.backgroundColor) || cs.backgroundImage !== 'none'
+    || (cs.backdropFilter && cs.backdropFilter !== 'none') || !!n.shadowRoot;
+  const stackAt = (px, py) => document.elementsFromPoint(px, py).filter((n) => !hosts.includes(n));
+  // Fixed and sticky elements can also sit behind the content (page backdrops, a hero the page
+  // slides over). Compare paint order where both are: at the tip, else where the anchor or an
+  // ancestor overlaps the cover. Undecided means a neighbour, such as a bar the anchor is nearing.
+  const isAbove = (cover, r, tipIn) => {
+    const order = (n, px, py) => {
+      // Both have to be there: hit tests skip pointer-events:none, which says nothing about paint.
+      const stack = stackAt(px, py), c = stack.findIndex((h) => cover.contains(h));
+      const a = stack.findIndex((h) => n.contains(h) && !cover.contains(h));
+      return c < 0 || a < 0 ? 0 : c < a ? 1 : -1;
+    };
+    let o = tipIn ? order(el, x + 1, y - 1) : 0;
+    for (let n = el; !o && n && !n.contains(cover); n = n.parentElement) {
+      const b = n.getBoundingClientRect();
+      const l = Math.max(b.left, r.left, 0), t = Math.max(b.top, r.top, 0);
+      const rt = Math.min(b.right, r.right, innerWidth), bt = Math.min(b.bottom, r.bottom, innerHeight);
+      if (rt - l > 1 && bt - t > 1) o = order(n, (l + rt) / 2, (t + bt) / 2);
+    }
+    return o >= 0;
+  };
+  const seen = new Set();
+  // The tip and the opposite corner: a bar over any side of the pin covers one of them.
+  for (const d of [2, size - 2]) {
+    const top = stackAt(x + d, y - d)[0];
+    let paint = null, cover = null;
+    // Stops at the anchor when the cover is inside it, e.g. a pin on <main> under main's own header.
+    for (let n = top; n && !n.contains(el); n = n.parentElement) {
+      const cs = getComputedStyle(n);
+      if (painted(n, cs)) paint = n;
+      if (cs.position === 'fixed' || cs.position === 'sticky') cover = paint;
+    }
+    if (!cover || seen.has(cover)) continue;
+    seen.add(cover);
+    const r = cover.getBoundingClientRect();
+    // At rest, or pinned to something that itself stays put, a pin may overlap its neighbours:
+    // it goes under them only when the spot it points at does.
+    const tipUnder = x + 1 > r.left && x + 1 < r.right && y - 1 > r.top && y - 1 < r.bottom;
+    if (((scrolled && !everStuck) || tipUnder) && isAbove(cover, r, tipUnder)) cut({ l: r.left, t: r.top, r: r.right, b: r.bottom });
+  }
+
+  if (hidden || box.r - box.l < 1 || box.b - box.t < 1) return HIDDEN;
+  // Untrimmed sides keep room for the pin's shadow and focus ring.
+  const side = (d) => (d > 0 ? (d / size) * 100 + '%' : '-24px');
+  const edges = [box.t - (y - size), x + size - box.r, y - box.b, box.l - x];
+  return edges.some((d) => d > 0) ? `clip-path:inset(${edges.map(side).join(' ')});` : '';
+};
+
+// Scroll the spot a pin points at into view, by the pin's own position, since its anchor can be
+// taller than the screen. Boxes with overflow:hidden are scrolled only on a live page, whose scripts
+// may scroll them back; in an export that would shift the layout for good. Self-contained too.
+globalThis.__pagepinReveal = function pagepinReveal(el, rx, ry, zoom, live) {
+  const behavior = matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth';
+  const root = document.documentElement, r = el.getBoundingClientRect();
+  let x = r.left + rx * r.width, y = r.top + ry * r.height, held = false;
+  if (!Number.isFinite(x + y)) return;
+  const by = (n, box, z) => {
+    let top = y - (box.top + box.bottom) / 2, left = x < box.left || x > box.right ? x - (box.left + box.right) / 2 : 0;
+    const maxY = (n.scrollHeight - n.clientHeight) * z, maxX = (n.scrollWidth - n.clientWidth) * z, rtl = getComputedStyle(n).direction === 'rtl';
+    top = Math.max(-n.scrollTop * z, Math.min(top, maxY - n.scrollTop * z));
+    left = Math.max((rtl ? -maxX : 0) - n.scrollLeft * z, Math.min(left, (rtl ? 0 : maxX) - n.scrollLeft * z));
+    n.scrollBy({ top: top / z, left: left / z, behavior });
+    x -= left; y -= top;
+  };
+  const within = (b) => x >= b.left && x <= b.right && y >= b.top && y <= b.bottom;
+  // `held`: inside something sticky. Once in view it may be stuck, and scrolling wouldn't move it.
+  for (let n = el; n && n !== root; n = n.parentElement) {
+    const cs = getComputedStyle(n);
+    const flow = cs.overflowY + cs.overflowX, free = /auto|scroll/.test(flow);
+    if (n !== el && !(n === document.body && getComputedStyle(root).overflowY === 'visible') && (free || (live && /hidden/.test(flow)))) {
+      const b = n.getBoundingClientRect();
+      if ((free && !held) || !within(b)) by(n, b, zoom);
+      if (free) held = false;
+    }
+    if (cs.position === 'fixed') return;
+    if (cs.position === 'sticky') held = true;
+  }
+  const view = { top: 0, left: 0, right: innerWidth, bottom: innerHeight };
+  // The page's own scroller counts in viewport pixels, whatever the zoom on <html>.
+  if (!held || !within(view)) by(document.scrollingElement || root, view, 1);
+};
+
 // Read-only viewer embedded in every export. It is serialized with Function.prototype.toString,
 // so it must be fully self-contained: no closures, no extension APIs.
-globalThis.__pagepinViewer = function pagepinViewer(CSS) {
+globalThis.__pagepinViewer = function pagepinViewer(CSS, clip, reveal) {
   // Remove our own script element right away so page CSS can't render (and leak) anything.
   if (document.currentScript) document.currentScript.remove();
   // Read the single source of truth metadata comment directly inside <body>.
@@ -90,9 +223,15 @@ globalThis.__pagepinViewer = function pagepinViewer(CSS) {
     const el = anchorEl(c), a = c.anchor || {}, z = zoom(), o = pinHost.getBoundingClientRect();
     if (el) {
       const r = el.getBoundingClientRect();
-      if (r.width || r.height) return { x: (r.left - o.left + num(a.rx) * r.width) / z, y: (r.top - o.top + num(a.ry) * r.height) / z };
+      if (r.width || r.height) return { el, x: (r.left - o.left + num(a.rx) * r.width) / z, y: (r.top - o.top + num(a.ry) * r.height) / z };
     }
-    return { x: num(a.x), y: num(a.y) };
+    return { el: null, x: num(a.x), y: num(a.y) };
+  }
+  // The open pin is never tucked away: an overlay captured in the export can't be closed, so its
+  // list item has to be able to bring a pin behind it out.
+  function pinCss(p, id) {
+    const z = zoom(), o = pinHost.getBoundingClientRect();
+    return `left:${p.x}px;top:${p.y}px;${id === S.open ? '' : clip(p.el, o.left + p.x * z, o.top + p.y * z, 30 * z, [pinHost, floatHost])}`;
   }
   function popPos(p) {
     const W = 300, z = zoom(), o = pinHost.getBoundingClientRect();
@@ -110,7 +249,7 @@ globalThis.__pagepinViewer = function pagepinViewer(CSS) {
     else pinHost.removeAttribute('data-pp-open-id');
     const pins = S.hidden ? [] : vis().map((c) => {
       const p = pos(c);
-      return `<button class="pin${c.resolved ? ' resolved' : ''}${S.open === c.id ? ' active' : ''}" data-id="${esc(c.id)}" style="left:${p.x}px;top:${p.y}px" aria-label="Comment ${Number(c.n)}">${Number(c.n)}</button>`;
+      return `<button class="pin${c.resolved ? ' resolved' : ''}${S.open === c.id ? ' active' : ''}" data-id="${esc(c.id)}" style="${pinCss(p, c.id)}" aria-label="Comment ${Number(c.n)}">${Number(c.n)}</button>`;
     });
     const c = !S.hidden && DATA.comments.find((x) => x.id === S.open);
     if (c) {
@@ -135,12 +274,13 @@ globalThis.__pagepinViewer = function pagepinViewer(CSS) {
     if (fit !== top) pop.style.top = fit + 'px';
   }
   function reposition() {
+    const moves = [];
     for (const b of pinsEl.querySelectorAll('.pin')) {
       const c = DATA.comments.find((x) => x.id === b.dataset.id);
       if (!c) continue;
-      const p = pos(c);
-      b.style.left = p.x + 'px'; b.style.top = p.y + 'px';
+      moves.push([b, pinCss(pos(c), c.id)]);
     }
+    for (const [b, css] of moves) b.style.cssText = css;
     const pop = pinsEl.querySelector('.pop'), c = DATA.comments.find((x) => x.id === S.open);
     if (pop && c) { const pp = popPos(pos(c)); pop.style.left = pp.left + 'px'; pop.style.top = pp.top + 'px'; fitPop(); }
   }
@@ -181,7 +321,10 @@ globalThis.__pagepinViewer = function pagepinViewer(CSS) {
     S.open = id; S.hidden = false;
     render();
     const b = pinsEl.querySelector('.pin.active');
-    if (b) b.scrollIntoView({ block: 'center', inline: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+    // The pin can't scroll an inner scroll box; its anchor can.
+    const el = pos(c).el;
+    if (el) reveal(el, num(c.anchor.rx), num(c.anchor.ry), zoom());
+    else if (b) b.scrollIntoView({ block: 'center', inline: 'center', behavior: matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
     const item = floatEl.querySelector(`.item[data-id="${CSS_ESC(id)}"]`);
     if (item) item.focus({ preventScroll: true });
   }

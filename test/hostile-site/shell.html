@@ -1,0 +1,18 @@
+<!doctype html><html><head><title>shell</title><style>
+html,body{height:100%;margin:0;overflow:hidden} .top{height:40px;background:#ddd} #app{height:calc(100vh - 40px)}
+.view{height:100%;overflow:auto} .hdr{position:sticky;top:0;height:60px;background:#fff;border-bottom:1px solid #ccc} .card{height:120px;margin:40px 20px;background:#eef}
+[hidden]{display:none!important}</style></head><body><div class="top">Top bar</div><div id="app"></div><script>
+// A router that hides the old copy of a view and mounts a fresh one; the "updated" text changes per mount.
+let gen = 0;
+const show = () => {
+  const v = new URLSearchParams(location.search).get('v') || 'a'; gen++;
+  for (const c of document.getElementById('app').children) c.hidden = true;
+  const d = document.createElement('div'); d.className = 'view';
+  d.innerHTML = `<div class="hdr"><button class="filter">All ${v} industries</button></div><main>` + Array.from({ length: 14 }, (_, i) =>
+    `<div class="card"><h3>Card ${v} ${'abcdefghijklmn'[i]}</h3><p class="ago">updated ${gen + i} min ago</p></div>`).join('')
+    + '<div role="tabpanel" hidden><b>Plan monthly</b> <i>Choose</i></div><div role="tabpanel"><b>Plan yearly</b> <i>Choose</i></div></main>';
+  document.getElementById('app').append(d);
+};
+window.go = (v) => { history.pushState(0, '', '?v=' + v); show(); };
+addEventListener('popstate', () => setTimeout(show, 100)); show();
+</script></body></html>
