@@ -99,6 +99,24 @@ const check = (name, ok, extra = '') => { console.log(`${ok ? 'PASS' : 'FAIL'}  
     // Leave comment mode, open pin 1, reply + resolve
     await page.keyboard.press('c');
     check('C toggles comment mode off', await float.locator('.capture').count() === 0);
+
+    // Deleting frees the number: existing pins keep theirs, the next comment takes the lowest free one
+    const numbers = async () => (await host.locator('.pin[data-id]').allInnerTexts()).join(',');
+    await host.locator('.pin[data-id]').first().click();
+    await host.locator('[data-act="delete"]').click();
+    await host.locator('[data-act="confirm-delete"]').click();
+    check('deleting #1 leaves #2 numbered as is', await numbers() === '2', await numbers());
+    await page.keyboard.press('c');
+    for (const [dx, text] of [[40, 'Headline is too loose — tighten tracking'], [120, 'Third']]) {
+      await page.mouse.click(h1.x + dx, h1.y + 10);
+      await host.locator('textarea[data-field="draft"]').fill(text);
+      await host.locator('[data-act="post"]').click();
+    }
+    check('new comments reuse the freed number, then continue, in order', await numbers() === '1,2,3', await numbers());
+    await page.keyboard.press('c');
+    await host.locator('.pin[data-id]').nth(2).click();
+    await host.locator('[data-act="delete"]').click();
+    await host.locator('[data-act="confirm-delete"]').click();
     await host.locator('.pin[data-id]').first().click();
     await host.locator('textarea[data-field="reply"]').fill('Agreed, will fix');
     await host.locator('[data-act="reply"]').click();

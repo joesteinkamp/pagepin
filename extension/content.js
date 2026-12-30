@@ -936,11 +936,15 @@
     const ta = q('textarea[data-field="draft"]');
     const text = ta && ta.value.trim();
     if (!text || !state.draft) return;
-    const n = state.comments.reduce((m, c) => Math.max(m, c.n), 0) + 1;
+    // Lowest free number: deleting a comment releases its number, existing comments never renumber.
+    const used = new Set(state.comments.map((c) => Number(c.n)));
+    let n = 1;
+    while (used.has(n)) n++;
     const now = Date.now();
     const author = exportAuthorName();
     const c = { id: uid(), n, text, author, authorId: state.userId, createdAt: now, resolved: false, resolvedAt: null, resolvedBy: null, resolvedById: null, replies: [], anchor: state.draft.anchor };
     state.comments.push(c);
+    state.comments.sort((a, b) => a.n - b.n || a.createdAt - b.createdAt);
     state.draft = null; state.openId = null;
     ta.value = '';
     render();
